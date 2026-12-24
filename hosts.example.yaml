@@ -6,6 +6,7 @@ defaults:
   connect_timeout: 10s
   idle_timeout: 5m
   exec_timeout: 30s
+  max_exec_timeout: 5m        # 单次 exec_command / host_status 允许请求的最大超时上限
   max_output_bytes: 65536     # stdout / stderr 各自最大 64 KiB
   max_file_bytes: 1048576     # read_file / write_file 最大 1 MiB
   # 追加到内置高危规则之外的全局正则黑名单
@@ -14,6 +15,7 @@ defaults:
 
 hosts:
   # 1. 生产节点：只读模式（默认），仅允许安全查询命令与白名单日志读取
+  # 注意：allowed_paths 仅约束 SFTP read_file/write_file，readonly 模式的 exec_command 仍以远端 SSH 用户权限读取文件
   prod-web-1:
     host: 192.168.10.11
     port: 22
@@ -28,7 +30,7 @@ hosts:
       - /var/log/nginx
       - /etc/nginx/nginx.conf
 
-  # 2. 发布节点：白名单模式，仅允许匹配正则的运维动作及指定目录读写
+  # 2. 发布节点：白名单模式（自动整串锚定且禁止换行），仅允许匹配正则的运维动作及指定目录读写
   app-deploy:
     host: 192.168.10.20
     port: 2222
@@ -39,8 +41,8 @@ hosts:
     mode: allowlist
     allowlist:
       - '^systemctl (status|restart|reload) myapp$'
-      - '^journalctl -u myapp\b'
-      - '^docker (ps|logs|inspect)\b'
+      - '^journalctl -u myapp( -[a-zA-Z0-9=_-]+)*$'
+      - '^docker (ps|logs|inspect)( [a-zA-Z0-9._:/=-]+)*$'
     denylist:
       - '--privileged'
     allowed_paths:

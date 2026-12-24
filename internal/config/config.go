@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -28,9 +30,12 @@ const (
 	DefaultConnectTimeout = 10 * time.Second
 	DefaultIdleTimeout    = 5 * time.Minute
 	DefaultExecTimeout    = 30 * time.Second
+	DefaultMaxExecTimeout = 5 * time.Minute
 	DefaultMaxOutputBytes = 64 * 1024
 	DefaultMaxFileBytes   = 1024 * 1024
 )
+
+var envVarNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Duration wraps time.Duration for human-readable YAML parsing (e.g. "30s", "5m").
 type Duration time.Duration
@@ -63,6 +68,7 @@ type Defaults struct {
 	ConnectTimeout Duration `yaml:"connect_timeout"`
 	IdleTimeout    Duration `yaml:"idle_timeout"`
 	ExecTimeout    Duration `yaml:"exec_timeout"`
+	MaxExecTimeout Duration `yaml:"max_exec_timeout"`
 	MaxOutputBytes int      `yaml:"max_output_bytes"`
 	MaxFileBytes   int      `yaml:"max_file_bytes"`
 	Denylist       []string `yaml:"denylist"`
@@ -139,20 +145,15 @@ func (c *Config) normalizeAndValidate() error {
 	if c.Defaults.ExecTimeout == 0 {
 		c.Defaults.ExecTimeout = Duration(DefaultExecTimeout)
 	}
+	if c.Defaults.MaxExecTimeout == 0 {
+		c.Defaults.MaxExecTimeout = Duration(max(DefaultMaxExecTimeout, c.Defaults.ExecTimeout.Std()))
+	}
 	if c.Defaults.MaxOutputBytes == 0 {
 		c.Defaults.MaxOutputBytes = DefaultMaxOutputBytes
 	}
 	if c.Defaults.MaxFileBytes == 0 {
 		c.Defaults.MaxFileBytes = DefaultMaxFileBytes
 	}
-	if strings.TrimSpace(c.Defaults.KnownHostsPath) == "" {
-		c.Defaults.KnownHostsPath = "~/.ssh/known_hosts"
-	}
-	expandedKnownHosts, err := expandHome(c.Defaults.KnownHostsPath)
-	if err != nil {
-		return fmt.Errorf("expand defaults.known_hosts_path: %w", err)
-	}
-	c.Defaults.KnownHostsPath = expandedKnownHosts
 
 	if c.Defaults.ConnectTimeout.Std() <= 0 {
 		return errors.New("defaults.connect_timeout must be > 0")
@@ -163,6 +164,9 @@ func (c *Config) normalizeAndValidate() error {
 	if c.Defaults.ExecTimeout.Std() <= 0 {
 		return errors.New("defaults.exec_timeout must be > 0")
 	}
+	if c.Defaults.MaxExecTimeout.Std() < c.Defaults.ExecTimeout.Std() {
+		return errors.New("defaults.max_exec_timeout must be >= defaults.exec_timeout")
+	}
 	if c.Defaults.MaxOutputBytes <= 0 {
 		return errors.New("defaults.max_output_bytes must be > 0")
 	}
@@ -170,6 +174,9 @@ func (c *Config) normalizeAndValidate() error {
 		return errors.New("defaults.max_file_bytes must be > 0")
 	}
 	for i, pat := range c.Defaults.Denylist {
+		if strings.TrimSpace(pat) == "" {
+			return fmt.Errorf("defaults.denylist[%d] cannot be empty", i)
+		}
 		if _, err := regexp.Compile(pat); err != nil {
 			return fmt.Errorf("defaults.denylist[%d] invalid regex %q: %w", i, pat, err)
 		}
@@ -179,9 +186,32 @@ func (c *Config) normalizeAndValidate() error {
 		return errors.New("at least one host must be configured under hosts")
 	}
 
+	// Lazily resolve defaults.known_hosts_path only when configured or inherited by a host.
+	c.Defaults.KnownHostsPath = strings.TrimSpace(c.Defaults.KnownHostsPath)
+	needsDefaultKnownHosts := c.Defaults.KnownHostsPath != ""
+	if !needsDefaultKnownHosts {
+		for _, h := range c.Hosts {
+			if h != nil && !h.InsecureIgnoreHostKey && strings.TrimSpace(h.KnownHostsPath) == "" {
+				needsDefaultKnownHosts = true
+				break
+			}
+		}
+	}
+	if needsDefaultKnownHosts {
+		rawKH := c.Defaults.KnownHostsPath
+		if rawKH == "" {
+			rawKH = "~/.ssh/known_hosts"
+		}
+		expandedKnownHosts, err := expandHome(rawKH)
+		if err != nil {
+			return fmt.Errorf("expand defaults.known_hosts_path: %w", err)
+		}
+		c.Defaults.KnownHostsPath = expandedKnownHosts
+	}
+
 	for name, h := range c.Hosts {
-		if strings.TrimSpace(name) == "" {
-			return errors.New("host alias cannot be empty")
+		if name == "" || strings.TrimSpace(name) != name || hasControlChars(name) {
+			return fmt.Errorf("host alias %q must be non-empty without surrounding whitespace or control characters", name)
 		}
 		if h == nil {
 			return fmt.Errorf("host %q has empty configuration", name)
@@ -190,13 +220,15 @@ func (c *Config) normalizeAndValidate() error {
 		h.Host = strings.TrimSpace(h.Host)
 		h.User = strings.TrimSpace(h.User)
 		h.KeyPath = strings.TrimSpace(h.KeyPath)
+		h.KeyPassphraseEnv = strings.TrimSpace(h.KeyPassphraseEnv)
 		h.KnownHostsPath = strings.TrimSpace(h.KnownHostsPath)
+		h.Mode = Mode(strings.TrimSpace(string(h.Mode)))
 
-		if h.Host == "" {
-			return fmt.Errorf("host %q: host address is required", name)
+		if err := validateHostAddress(h.Host); err != nil {
+			return fmt.Errorf("host %q: %w", name, err)
 		}
-		if h.User == "" {
-			return fmt.Errorf("host %q: user is required", name)
+		if h.User == "" || hasControlChars(h.User) {
+			return fmt.Errorf("host %q: user is required and must not contain control characters", name)
 		}
 		if h.Port == 0 {
 			h.Port = DefaultPort
@@ -207,6 +239,14 @@ func (c *Config) normalizeAndValidate() error {
 		if h.KeyPath == "" && !h.UseAgent {
 			return fmt.Errorf("host %q: either key_path or use_agent must be configured", name)
 		}
+		if h.KeyPassphraseEnv != "" {
+			if h.KeyPath == "" {
+				return fmt.Errorf("host %q: key_passphrase_env requires key_path", name)
+			}
+			if !envVarNameRe.MatchString(h.KeyPassphraseEnv) {
+				return fmt.Errorf("host %q: key_passphrase_env must be a valid environment variable name", name)
+			}
+		}
 		if h.KeyPath != "" {
 			expandedKey, err := expandHome(h.KeyPath)
 			if err != nil {
@@ -214,9 +254,17 @@ func (c *Config) normalizeAndValidate() error {
 			}
 			h.KeyPath = expandedKey
 		}
-		if h.KnownHostsPath == "" {
-			h.KnownHostsPath = c.Defaults.KnownHostsPath
-		} else {
+		if !h.InsecureIgnoreHostKey {
+			if h.KnownHostsPath == "" {
+				h.KnownHostsPath = c.Defaults.KnownHostsPath
+			} else {
+				expandedKH, err := expandHome(h.KnownHostsPath)
+				if err != nil {
+					return fmt.Errorf("host %q: expand known_hosts_path: %w", name, err)
+				}
+				h.KnownHostsPath = expandedKH
+			}
+		} else if h.KnownHostsPath != "" {
 			expandedKH, err := expandHome(h.KnownHostsPath)
 			if err != nil {
 				return fmt.Errorf("host %q: expand known_hosts_path: %w", name, err)
@@ -237,11 +285,17 @@ func (c *Config) normalizeAndValidate() error {
 			return fmt.Errorf("host %q: mode is allowlist but allowlist is empty", name)
 		}
 		for i, pat := range h.Allowlist {
+			if strings.TrimSpace(pat) == "" {
+				return fmt.Errorf("host %q: allowlist[%d] cannot be empty", name, i)
+			}
 			if _, err := regexp.Compile(pat); err != nil {
 				return fmt.Errorf("host %q: allowlist[%d] invalid regex %q: %w", name, i, pat, err)
 			}
 		}
 		for i, pat := range h.Denylist {
+			if strings.TrimSpace(pat) == "" {
+				return fmt.Errorf("host %q: denylist[%d] cannot be empty", name, i)
+			}
 			if _, err := regexp.Compile(pat); err != nil {
 				return fmt.Errorf("host %q: denylist[%d] invalid regex %q: %w", name, i, pat, err)
 			}
@@ -249,6 +303,9 @@ func (c *Config) normalizeAndValidate() error {
 
 		cleanedPaths := make([]string, 0, len(h.AllowedPaths))
 		for i, rawPath := range h.AllowedPaths {
+			if hasControlChars(rawPath) {
+				return fmt.Errorf("host %q: allowed_paths[%d] must not contain control characters", name, i)
+			}
 			p := strings.TrimSpace(rawPath)
 			if p == "" || !strings.HasPrefix(p, "/") {
 				return fmt.Errorf("host %q: allowed_paths[%d] %q must be an absolute path starting with /", name, i, rawPath)
@@ -261,6 +318,22 @@ func (c *Config) normalizeAndValidate() error {
 		h.AllowedPaths = cleanedPaths
 	}
 
+	return nil
+}
+
+func validateHostAddress(addr string) error {
+	if addr == "" {
+		return errors.New("host address is required")
+	}
+	if hasControlChars(addr) || strings.ContainsAny(addr, " \t") {
+		return fmt.Errorf("invalid host address %q: must not contain whitespace or control characters", addr)
+	}
+	// Bare IPv6 literals are valid; otherwise reject host:port embedded in host field.
+	if _, err := netip.ParseAddr(addr); err != nil {
+		if _, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			return fmt.Errorf("host address %q must not embed a port (use the port field instead)", addr)
+		}
+	}
 	return nil
 }
 
@@ -314,6 +387,15 @@ func expandHome(p string) (string, error) {
 func hasDotDotSegment(p string) bool {
 	for seg := range strings.SplitSeq(p, "/") {
 		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
 			return true
 		}
 	}
