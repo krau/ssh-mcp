@@ -1,0 +1,122 @@
+# ssh-mcp
+
+极简、单二进制、零 CGO 依赖的 Go 多机 SSH MCP Server。  
+基于官方 MCP Go SDK（`github.com/modelcontextprotocol/go-sdk`），原生同时支持 **stdio** 与 **Streamable HTTP (`/mcp`)** 传输层。
+
+## 特性
+
+- **单二进制静态编译**：纯 Go 实现（`CGO_ENABLED=0`），无外部运行时或 Docker Compose 依赖。
+- **多机连接池**：基于 `golang.org/x/crypto/ssh` 与 `sftp`，按主机复用连接，支持空闲自动回收与断链自动重连。
+- **分级安全策略**：
+  - 每台主机独立配置模式：`readonly`（默认）/ `allowlist` / `full`。
+  - 内置高危命令黑名单（拦截 `rm -rf /`、`mkfs`、`dd of=/dev/*`、`shutdown/reboot`、fork bomb 等），支持全局和单机追加自定义正则黑名单。
+  - 默认强制校验 `known_hosts`（可按主机显式设置 `insecure_ignore_host_key: true` 跳过）。
+  - 远端文件读写受 `allowed_paths` 路径白名单、大小上限和主机模式约束。
+- **可观测与鉴权**：
+  - `log/slog` JSON 结构化审计日志（时间戳、工具、主机、命令/路径、退出码、耗时），严禁记录私钥/口令/Token。
+  - HTTP 模式支持可选 Bearer Token 中间件与 `/healthz` 健康检查，方便直接部署在 `cloudflared` Tunnel 后。
+
+## 核心 MCP Tools
+
+| Tool | 说明 |
+| --- | --- |
+| `list_hosts` | 列出已配置主机及标签、模式、允许路径（自动剔除密钥/凭据字段） |
+| `exec_command` | 执行非交互命令，支持 `timeout_seconds`（默认 30s）与 `stdout`/`stderr` 字节截断 |
+| `host_status` | 一键采集目标主机的 `uptime`、load average、内存与磁盘使用率快照 |
+| `read_file` | 通过 SFTP 读取受 `allowed_paths` 和 `max_file_bytes` 限制的远端文件 |
+| `write_file` | 通过 SFTP 写入远端文件（`readonly` 主机禁止，受路径白名单和大小限制） |
+
+## 构建与测试
+
+```bash
+# 运行全部单元测试
+go test -race ./...
+
+# 静态编译单二进制（Linux amd64 示例）
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ssh-mcp ./cmd/ssh-mcp
+```
+
+## 快速开始
+
+1. 复制并编辑主机配置：
+
+```bash
+cp hosts.example.yaml hosts.yaml
+```
+
+2. 确保目标主机指纹已写入 `~/.ssh/known_hosts`（例如 `ssh-keyscan -H <host> >> ~/.ssh/known_hosts`）。
+
+### 方式一：stdio 模式（本地 MCP 客户端）
+
+```bash
+./ssh-mcp --config ./hosts.yaml --transport stdio
+```
+
+MCP 客户端配置示例（如 Claude Desktop / Cursor）：
+
+```json
+{
+  "mcpServers": {
+    "ssh-mcp": {
+      "command": "/usr/local/bin/ssh-mcp",
+      "args": ["--config", "/etc/ssh-mcp/hosts.yaml", "--transport", "stdio"]
+    }
+  }
+}
+```
+
+### 方式二：Streamable HTTP 模式 + `cloudflared` Tunnel
+
+本地仅监听回环地址并启用 Bearer Token 鉴权与独立审计日志：
+
+```bash
+export SSH_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+
+./ssh-mcp \
+  --config ./hosts.yaml \
+  --transport http \
+  --listen 127.0.0.1:8080 \
+  --stateless \
+  --disable-localhost-protection \
+  --audit-log /var/log/ssh-mcp-audit.jsonl
+```
+
+> 说明：官方 Go MCP SDK 默认开启 localhost DNS Rebinding 保护，会拒绝 `127.0.0.1` 收到非 `localhost` `Host` 头的请求。使用 `cloudflared` 转发公网域名时，请开启 `--disable-localhost-protection`（或在 `cloudflared` ingress 中设置 `httpHostHeader: localhost`），并务必启用 `--auth-token`（或配合 Cloudflare Access）。
+
+`cloudflared` 配置示例（`~/.cloudflared/config.yml`）：
+
+```yaml
+tunnel: <YOUR-TUNNEL-ID>
+credentials-file: /etc/cloudflared/<YOUR-TUNNEL-ID>.json
+
+ingress:
+  - hostname: ssh-mcp.example.com
+    service: http://127.0.0.1:8080
+    originRequest:
+      httpHostHeader: localhost
+  - service: http_status:404
+```
+
+启动 Tunnel：
+
+```bash
+cloudflared tunnel run <YOUR-TUNNEL-NAME>
+```
+
+远程 MCP 客户端连接地址为 `https://ssh-mcp.example.com/mcp`，请求头携带：
+
+```http
+Authorization: Bearer <SSH_MCP_AUTH_TOKEN>
+```
+
+## 常用 CLI 参数与环境变量
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--config` | `SSH_MCP_CONFIG` | `hosts.yaml` | YAML 配置文件路径 |
+| `--transport` | `SSH_MCP_TRANSPORT` | `stdio` | 传输层：`stdio` 或 `http` |
+| `--listen` | `SSH_MCP_LISTEN` | `127.0.0.1:8080` | HTTP 监听地址 |
+| `--auth-token` | `SSH_MCP_AUTH_TOKEN` | 空（不鉴权） | HTTP Bearer Token |
+| `--audit-log` | `SSH_MCP_AUDIT_LOG` | 空（输出到 `stderr`） | JSON 审计日志文件路径 |
+| `--stateless` | `SSH_MCP_STATELESS` | `false` | Streamable HTTP 无状态模式 |
+| `--disable-localhost-protection` | `SSH_MCP_DISABLE_LOCALHOST_PROTECTION` | `false` | 允许回环监听接收反向代理的外部 `Host` 头 |
