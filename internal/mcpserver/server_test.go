@@ -20,15 +20,19 @@ import (
 )
 
 type fakeRunner struct {
-	execCalls  int
-	readCalls  int
-	writeCalls int
-	lastMode   os.FileMode
-	files      map[string][]byte
+	execCalls   int
+	lastCmd     string
+	lastTimeout time.Duration
+	readCalls   int
+	writeCalls  int
+	lastMode    *os.FileMode
+	files       map[string][]byte
 }
 
-func (f *fakeRunner) Exec(_ context.Context, host, command string, _ time.Duration, maxOutputBytes int) (*sshpool.ExecResult, error) {
+func (f *fakeRunner) Exec(_ context.Context, host, command string, timeout time.Duration, maxOutputBytes int) (*sshpool.ExecResult, error) {
 	f.execCalls++
+	f.lastCmd = command
+	f.lastTimeout = timeout
 	out := "ran:" + host + ":" + command
 	truncated := false
 	if len(out) > maxOutputBytes {
@@ -50,6 +54,7 @@ func (f *fakeRunner) HostStatus(_ context.Context, host string, _ time.Duration)
 		Uptime:     "up 3 days",
 		Load:       &sshpool.LoadAvg{Load1: 0.1, Load5: 0.2, Load15: 0.3},
 		Memory:     &sshpool.MemoryUsage{TotalBytes: 1000, UsedBytes: 250, AvailableBytes: 750, UsedPercent: 25},
+		ExitCode:   0,
 		DurationMS: 8,
 	}, nil
 }
@@ -74,7 +79,7 @@ func (f *fakeRunner) ReadFile(_ context.Context, _ string, remotePath string, ma
 	}, nil
 }
 
-func (f *fakeRunner) WriteFile(_ context.Context, _ string, remotePath string, content []byte, perm os.FileMode) (*sshpool.WriteFileResult, error) {
+func (f *fakeRunner) WriteFile(_ context.Context, _ string, remotePath string, content []byte, perm *os.FileMode) (*sshpool.WriteFileResult, error) {
 	f.writeCalls++
 	f.lastMode = perm
 	if f.files == nil {
@@ -93,6 +98,8 @@ func setupTestServer(t *testing.T) (*mcp.Server, *fakeRunner, *bytes.Buffer) {
 	t.Helper()
 	cfg, err := config.Parse([]byte(`
 defaults:
+  exec_timeout: 30s
+  max_exec_timeout: 2m
   max_output_bytes: 128
   max_file_bytes: 64
 hosts:
@@ -164,19 +171,20 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatalf("list_hosts leaked sensitive config: %s", rawJSON)
 	}
 
-	// 2. exec_command allowed on readonly host.
+	// 2. exec_command executes normalized command and clamps oversized timeout_seconds.
 	res, err = clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "exec_command",
 		Arguments: map[string]any{
-			"host":    "prod",
-			"command": "ls -la /var/log",
+			"host":            "prod",
+			"command":         "  ls -la /var/log  ",
+			"timeout_seconds": 99999999,
 		},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("exec_command allowed failed: err=%v res=%+v", err, res)
 	}
-	if runner.execCalls != 1 {
-		t.Fatalf("expected 1 exec call, got %d", runner.execCalls)
+	if runner.execCalls != 1 || runner.lastCmd != "ls -la /var/log" || runner.lastTimeout != 2*time.Minute {
+		t.Fatalf("unexpected exec state: calls=%d cmd=%q timeout=%v", runner.execCalls, runner.lastCmd, runner.lastTimeout)
 	}
 
 	// 3. exec_command blocked on dangerous command (must return tool IsError and NOT call runner).
@@ -222,7 +230,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatalf("expected read_file outside allowed_paths to fail: err=%v res=%+v", err, res)
 	}
 
-	// 6. write_file blocked on readonly host, succeeds on full host.
+	// 6. write_file blocked on readonly host, succeeds on full host including explicit mode "0000".
 	res, err = clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "write_file",
 		Arguments: map[string]any{
@@ -246,8 +254,24 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("write_file on dev failed: err=%v res=%+v", err, res)
 	}
-	if runner.writeCalls != 1 || runner.lastMode != 0o640 {
-		t.Fatalf("unexpected write state: calls=%d mode=%o", runner.writeCalls, runner.lastMode)
+	if runner.writeCalls != 1 || runner.lastMode == nil || *runner.lastMode != 0o640 {
+		t.Fatalf("unexpected write state: calls=%d mode=%v", runner.writeCalls, runner.lastMode)
+	}
+
+	res, err = clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "write_file",
+		Arguments: map[string]any{
+			"host":    "dev",
+			"path":    "/tmp/app/locked.txt",
+			"content": "x",
+			"mode":    "0000",
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("write_file mode 0000 failed: err=%v res=%+v", err, res)
+	}
+	if runner.lastMode == nil || *runner.lastMode != 0 {
+		t.Fatalf("expected explicit 0000 mode pointer, got %v", runner.lastMode)
 	}
 
 	// Audit log must contain structured JSON entries and never leak keys.
@@ -261,28 +285,38 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 }
 
 func TestStreamableHTTPAndBearerAuth(t *testing.T) {
-	srv, _, _ := setupTestServer(t)
+	srv, _, auditBuf := setupTestServer(t)
 	handler := NewHTTPHandler(srv, HTTPOptions{
 		AuthToken:                  "s3cr3t-token",
 		Stateless:                  true,
 		DisableLocalhostProtection: true,
+		Audit:                      audit.New(auditBuf),
 	})
 	ts := httptest.NewServer(handler)
 	defer ts.Close()
 
-	// /healthz should not require auth.
+	// GET /healthz should succeed without auth; POST /healthz should be 405.
 	resp, err := http.Get(ts.URL + "/healthz")
 	if err != nil {
 		t.Fatalf("GET /healthz: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on /healthz, got %d", resp.StatusCode)
+		t.Fatalf("expected 200 on GET /healthz, got %d", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.URL+"/healthz", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("POST /healthz: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /healthz, got %d", resp.StatusCode)
 	}
 
 	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
 
-	// Missing auth -> 401.
+	// Missing auth -> 401 and audited.
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -293,6 +327,9 @@ func TestStreamableHTTPAndBearerAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+	if !strings.Contains(auditBuf.String(), `"tool":"http_auth"`) {
+		t.Fatalf("expected 401 auth failure to be audited, got: %s", auditBuf.String())
 	}
 
 	// Wrong auth -> 401.
@@ -309,11 +346,11 @@ func TestStreamableHTTPAndBearerAuth(t *testing.T) {
 		t.Fatalf("expected 401 with wrong token, got %d", resp.StatusCode)
 	}
 
-	// Valid auth -> 200.
+	// Valid auth with RFC-compliant case-insensitive scheme and extra whitespace -> 200.
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Authorization", "Bearer s3cr3t-token")
+	req.Header.Set("Authorization", "bearer   s3cr3t-token  ")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST /mcp valid token: %v", err)

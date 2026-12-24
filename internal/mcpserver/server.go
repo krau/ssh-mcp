@@ -42,14 +42,14 @@ type ListHostsOutput struct {
 type ExecCommandInput struct {
 	Host           string `json:"host" jsonschema:"Configured host alias from list_hosts"`
 	Command        string `json:"command" jsonschema:"Non-interactive shell command to execute on the host"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Execution timeout in seconds (defaults to server config, typically 30s)"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Execution timeout in seconds (defaults to server config, clamped to max_exec_timeout)"`
 	MaxOutputBytes int    `json:"max_output_bytes,omitempty" jsonschema:"Maximum bytes captured per stdout/stderr stream (clamped to server limit)"`
 }
 
 // HostStatusInput is the request schema for host_status.
 type HostStatusInput struct {
 	Host           string `json:"host" jsonschema:"Configured host alias from list_hosts"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Probe timeout in seconds (defaults to server config)"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Probe timeout in seconds (defaults to server config, clamped to max_exec_timeout)"`
 }
 
 // ReadFileInput is the request schema for read_file.
@@ -112,7 +112,8 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ExecCommandInput) (*mcp.CallToolResult, *sshpool.ExecResult, error) {
 		start := time.Now()
 
-		if err := deps.Policy.CheckCommand(in.Host, in.Command); err != nil {
+		normalizedCmd, err := deps.Policy.CheckCommand(in.Host, in.Command)
+		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "exec_command",
 				Host:       in.Host,
@@ -124,12 +125,12 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			return nil, nil, err
 		}
 
-		timeout, err := resolveTimeout(in.TimeoutSeconds, deps.Config.Defaults.ExecTimeout.Std())
+		timeout, err := resolveTimeout(in.TimeoutSeconds, deps.Config.Defaults.ExecTimeout.Std(), deps.Config.Defaults.MaxExecTimeout.Std())
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "exec_command",
 				Host:       in.Host,
-				Command:    in.Command,
+				Command:    normalizedCmd,
 				DurationMS: time.Since(start).Milliseconds(),
 				Allowed:    false,
 				Error:      err.Error(),
@@ -139,14 +140,22 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 
 		maxOut, err := resolveLimit(in.MaxOutputBytes, deps.Config.Defaults.MaxOutputBytes, "max_output_bytes")
 		if err != nil {
+			deps.Audit.Log(ctx, audit.Event{
+				Tool:       "exec_command",
+				Host:       in.Host,
+				Command:    normalizedCmd,
+				DurationMS: time.Since(start).Milliseconds(),
+				Allowed:    false,
+				Error:      err.Error(),
+			})
 			return nil, nil, err
 		}
 
-		res, execErr := deps.Runner.Exec(ctx, in.Host, in.Command, timeout, maxOut)
+		res, execErr := deps.Runner.Exec(ctx, in.Host, normalizedCmd, timeout, maxOut)
 		ev := audit.Event{
 			Tool:       "exec_command",
 			Host:       in.Host,
-			Command:    in.Command,
+			Command:    normalizedCmd,
 			DurationMS: time.Since(start).Milliseconds(),
 			Allowed:    true,
 		}
@@ -187,8 +196,15 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			return nil, nil, err
 		}
 
-		timeout, err := resolveTimeout(in.TimeoutSeconds, deps.Config.Defaults.ExecTimeout.Std())
+		timeout, err := resolveTimeout(in.TimeoutSeconds, deps.Config.Defaults.ExecTimeout.Std(), deps.Config.Defaults.MaxExecTimeout.Std())
 		if err != nil {
+			deps.Audit.Log(ctx, audit.Event{
+				Tool:       "host_status",
+				Host:       in.Host,
+				DurationMS: time.Since(start).Milliseconds(),
+				Allowed:    false,
+				Error:      err.Error(),
+			})
 			return nil, nil, err
 		}
 
@@ -199,12 +215,14 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			DurationMS: time.Since(start).Milliseconds(),
 			Allowed:    true,
 		}
+		if st != nil {
+			exitCode := st.ExitCode
+			ev.ExitCode = &exitCode
+			ev.Truncated = st.Truncated
+			ev.DurationMS = st.DurationMS
+		}
 		if err != nil {
 			ev.Error = err.Error()
-		} else {
-			exitOK := 0
-			ev.ExitCode = &exitOK
-			ev.DurationMS = st.DurationMS
 		}
 		deps.Audit.Log(ctx, ev)
 		if err != nil {
@@ -215,7 +233,7 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "read_file",
-		Description: "Read a remote file via SFTP, restricted to the host's allowed_paths and server max_file_bytes limit.",
+		Description: "Read a remote regular file via SFTP, restricted to the host's allowed_paths (with canonical symlink verification) and server max_file_bytes limit.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:        "Read Remote File",
 			ReadOnlyHint: true,
@@ -238,6 +256,14 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 
 		maxBytes, err := resolveLimit(in.MaxBytes, deps.Config.Defaults.MaxFileBytes, "max_bytes")
 		if err != nil {
+			deps.Audit.Log(ctx, audit.Event{
+				Tool:       "read_file",
+				Host:       in.Host,
+				Path:       cleanedPath,
+				DurationMS: time.Since(start).Milliseconds(),
+				Allowed:    false,
+				Error:      err.Error(),
+			})
 			return nil, nil, err
 		}
 
@@ -264,7 +290,7 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "write_file",
-		Description: "Write a remote file via SFTP, restricted by host mode (disallowed on readonly hosts), allowed_paths, and server max_file_bytes limit.",
+		Description: "Atomically write a remote file via SFTP, restricted by host mode (disallowed on readonly hosts), allowed_paths (refusing symlinks), and server max_file_bytes limit.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Write Remote File",
 			DestructiveHint: new(true),
@@ -318,12 +344,19 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 	})
 }
 
-func resolveTimeout(seconds int, fallback time.Duration) (time.Duration, error) {
+func resolveTimeout(seconds int, fallback, maxCap time.Duration) (time.Duration, error) {
 	if seconds < 0 {
 		return 0, fmt.Errorf("timeout_seconds must be >= 0, got %d", seconds)
 	}
 	if seconds == 0 {
 		return fallback, nil
+	}
+	if maxCap <= 0 {
+		maxCap = config.DefaultMaxExecTimeout
+	}
+	maxSeconds := int(maxCap / time.Second)
+	if maxSeconds > 0 && seconds > maxSeconds {
+		return maxCap, nil
 	}
 	return time.Duration(seconds) * time.Second, nil
 }
@@ -338,14 +371,15 @@ func resolveLimit(requested, capLimit int, field string) (int, error) {
 	return requested, nil
 }
 
-func parseFileMode(modeStr string) (os.FileMode, error) {
+func parseFileMode(modeStr string) (*os.FileMode, error) {
 	s := strings.TrimSpace(modeStr)
 	if s == "" {
-		return 0, nil
+		return nil, nil
 	}
 	v, err := strconv.ParseUint(s, 8, 32)
 	if err != nil || v > 0o777 {
-		return 0, fmt.Errorf("invalid octal file mode %q (expected 0000-0777)", modeStr)
+		return nil, fmt.Errorf("invalid octal file mode %q (expected 0000-0777)", modeStr)
 	}
-	return os.FileMode(v), nil
+	mode := os.FileMode(v)
+	return &mode, nil
 }

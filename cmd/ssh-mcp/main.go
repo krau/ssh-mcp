@@ -5,7 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -37,7 +39,8 @@ func run() error {
 		configPath                 = flag.String("config", envOrDefault("SSH_MCP_CONFIG", "hosts.yaml"), "Path to hosts YAML config file")
 		transport                  = flag.String("transport", envOrDefault("SSH_MCP_TRANSPORT", "stdio"), "Transport mode: stdio or http")
 		listenAddr                 = flag.String("listen", envOrDefault("SSH_MCP_LISTEN", "127.0.0.1:8080"), "Listen address for http transport")
-		authToken                  = flag.String("auth-token", os.Getenv("SSH_MCP_AUTH_TOKEN"), "Optional Bearer token for http transport")
+		authToken                  = flag.String("auth-token", os.Getenv("SSH_MCP_AUTH_TOKEN"), "Optional Bearer token for http transport (prefer SSH_MCP_AUTH_TOKEN env var)")
+		allowUnauthenticated       = flag.Bool("allow-unauthenticated", envBool("SSH_MCP_ALLOW_UNAUTHENTICATED"), "Explicitly allow HTTP mode without auth token on non-loopback or reverse-proxied listeners")
 		auditLogPath               = flag.String("audit-log", os.Getenv("SSH_MCP_AUDIT_LOG"), "Path to JSON audit log file (defaults to stderr)")
 		stateless                  = flag.Bool("stateless", envBool("SSH_MCP_STATELESS"), "Run Streamable HTTP in stateless mode")
 		disableLocalhostProtection = flag.Bool("disable-localhost-protection", envBool("SSH_MCP_DISABLE_LOCALHOST_PROTECTION"), "Allow non-localhost Host headers on loopback (needed behind reverse proxies like cloudflared)")
@@ -89,21 +92,37 @@ func run() error {
 		return nil
 
 	case "http":
+		token := *authToken
+		if token != "" && strings.TrimSpace(token) == "" {
+			return errors.New("auth-token cannot be whitespace-only")
+		}
+		if token == "" && !*allowUnauthenticated {
+			if *disableLocalhostProtection || !isLoopbackListenAddr(*listenAddr) {
+				return errors.New("refusing to expose unauthenticated HTTP endpoint on non-loopback or proxied listener (set SSH_MCP_AUTH_TOKEN or pass --allow-unauthenticated)")
+			}
+		}
+
 		handler := mcpserver.NewHTTPHandler(server, mcpserver.HTTPOptions{
-			AuthToken:                  *authToken,
+			AuthToken:                  token,
 			Stateless:                  *stateless,
 			DisableLocalhostProtection: *disableLocalhostProtection,
+			Audit:                      auditLogger,
 		})
 		httpSrv := &http.Server{
 			Addr:              *listenAddr,
 			Handler:           handler,
 			ReadHeaderTimeout: 15 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			BaseContext: func(net.Listener) context.Context {
+				return ctx
+			},
 		}
 
 		errCh := make(chan error, 1)
 		go func() {
 			authState := "disabled"
-			if *authToken != "" {
+			if token != "" {
 				authState = "bearer-token"
 			}
 			fmt.Fprintf(os.Stderr, "ssh-mcp %s listening on http://%s/mcp (auth=%s, hosts=%d)\n", version, *listenAddr, authState, len(cfg.Hosts))
@@ -122,12 +141,27 @@ func run() error {
 			}
 			return nil
 		case err := <-errCh:
-			return fmt.Errorf("http server failed: %w", err)
+			if err != nil {
+				return fmt.Errorf("http server failed: %w", err)
+			}
+			return nil
 		}
 
 	default:
 		return fmt.Errorf("unsupported transport %q (expected stdio or http)", *transport)
 	}
+}
+
+func isLoopbackListenAddr(listenAddr string) bool {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
 }
 
 func envOrDefault(key, fallback string) string {
