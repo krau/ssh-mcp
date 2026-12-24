@@ -119,10 +119,14 @@ Authorization: Bearer <SSH_MCP_AUTH_TOKEN>
 | `--auth-token` | `SSH_MCP_AUTH_TOKEN` | 空（不鉴权） | HTTP 静态 Bearer Token |
 | `--oauth` | `SSH_MCP_OAUTH` | `false` | 启用内置 MCP OAuth 2.1（RFC 9728/8414/7591 + PKCE），兼容 Gemini / Claude 等连接器 |
 | `--oauth-password` | `SSH_MCP_OAUTH_PASSWORD` | 回退 `auth-token` | OAuth 授权确认页管理员口令 |
-| `--public-url` | `SSH_MCP_PUBLIC_URL` | 按请求头自动推导 | OAuth 元数据对外展示的公网基址 |
+| `--oauth-signing-secret` | `SSH_MCP_OAUTH_SIGNING_SECRET` | 从口令 scrypt 派生 | 可选独立 OAuth 令牌签名密钥 |
+| `--oauth-state-file` | `SSH_MCP_OAUTH_STATE_FILE` | 空（仅内存） | 可选 `0600` 状态文件，持久化动态客户端与 Refresh Token 轮换状态 |
+| `--oauth-disable-dcr` | `SSH_MCP_OAUTH_DISABLE_DCR` | `false` | 禁用公开的动态客户端注册（`/oauth/register`） |
+| `--public-url` | `SSH_MCP_PUBLIC_URL` | 按请求 `Host` 推导 | OAuth 元数据对外展示的公网基址（生产反代下强烈建议配置） |
+| `--trust-proxy-headers` | `SSH_MCP_TRUST_PROXY_HEADERS` | `false` | 信任反代传入的 `X-Forwarded-*` / `CF-*` 头（未配 `--public-url` 时用于反代） |
 | `--oauth-client-id` | `SSH_MCP_OAUTH_CLIENT_ID` | 空（仅 DCR） | 可选预注册 OAuth Client ID |
 | `--oauth-client-secret` | `SSH_MCP_OAUTH_CLIENT_SECRET` | 空 | 可选预注册 OAuth Client Secret |
-| `--oauth-redirect-uris` | `SSH_MCP_OAUTH_REDIRECT_URIS` | 空 | 可选预注册客户端允许的回调 URI（逗号分隔） |
+| `--oauth-redirect-uris` | `SSH_MCP_OAUTH_REDIRECT_URIS` | 空 | 预注册客户端允许的回调 URI（逗号分隔，配了 `--oauth-client-id` 时必填） |
 | `--audit-log` | `SSH_MCP_AUDIT_LOG` | 空（输出到 `stderr`） | JSON 审计日志文件路径 |
 | `--stateless` | `SSH_MCP_STATELESS` | `false` | Streamable HTTP 无状态模式 |
 | `--disable-localhost-protection` | `SSH_MCP_DISABLE_LOCALHOST_PROTECTION` | `false` | 允许回环监听接收反向代理的外部 `Host` 头 |
