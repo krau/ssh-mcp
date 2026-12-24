@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -13,11 +14,37 @@ import (
 
 const maxAuditFieldBytes = 4096
 
+type contextKey struct{}
+
+// RequestMeta carries caller identity metadata attached to a request context.
+type RequestMeta struct {
+	ClientID   string
+	RemoteAddr string
+}
+
+// WithRequestMeta returns a child context annotated with caller metadata for audit logging.
+func WithRequestMeta(ctx context.Context, meta RequestMeta) context.Context {
+	return context.WithValue(ctx, contextKey{}, meta)
+}
+
+// RequestMetaFromContext extracts caller metadata from ctx if present.
+func RequestMetaFromContext(ctx context.Context) RequestMeta {
+	if ctx == nil {
+		return RequestMeta{}
+	}
+	if meta, ok := ctx.Value(contextKey{}).(RequestMeta); ok {
+		return meta
+	}
+	return RequestMeta{}
+}
+
 // Event represents a single structured audit record.
 // Sensitive data (private keys, passphrases, auth tokens, file contents) must never be placed here.
 type Event struct {
 	Tool       string
 	Host       string
+	ClientID   string
+	RemoteAddr string
 	Command    string
 	Path       string
 	ExitCode   *int
@@ -62,12 +89,19 @@ func New(w io.Writer) *Logger {
 	return &Logger{slog: slog.New(h)}
 }
 
-// NewFromPath opens path in append mode (0600, refusing symlinks) or defaults to os.Stderr when empty.
+// NewFromPath opens path in append mode (0600, refusing symlinks and expanding ~/)
+// or defaults to os.Stderr when empty.
 func NewFromPath(filePath string) (*Logger, func() error, error) {
 	filePath = strings.TrimSpace(filePath)
 	if filePath == "" {
 		return New(os.Stderr), func() error { return nil }, nil
 	}
+	var err error
+	filePath, err = expandHome(filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	if info, err := os.Lstat(filePath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, nil, fmt.Errorf("audit log path %q must not be a symlink", filePath)
@@ -79,9 +113,18 @@ func NewFromPath(filePath string) (*Logger, func() error, error) {
 		return nil, nil, fmt.Errorf("stat audit log %q: %w", filePath, err)
 	}
 
-	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := openAppendNoFollow(filePath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open audit log %q: %w", filePath, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("stat opened audit log %q: %w", filePath, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("audit log path %q must be a regular file", filePath)
 	}
 	if runtime.GOOS != "windows" {
 		if err := f.Chmod(0o600); err != nil {
@@ -97,11 +140,25 @@ func (l *Logger) Log(ctx context.Context, ev Event) {
 	if l == nil || l.slog == nil {
 		return
 	}
+	meta := RequestMetaFromContext(ctx)
+	if ev.ClientID == "" {
+		ev.ClientID = meta.ClientID
+	}
+	if ev.RemoteAddr == "" {
+		ev.RemoteAddr = meta.RemoteAddr
+	}
+
 	attrs := []any{
 		slog.String("tool", ev.Tool),
 		slog.String("host", ev.Host),
 		slog.Bool("allowed", ev.Allowed),
 		slog.Int64("duration_ms", ev.DurationMS),
+	}
+	if ev.ClientID != "" {
+		attrs = append(attrs, slog.String("client_id", clampField(ev.ClientID, 128)))
+	}
+	if ev.RemoteAddr != "" {
+		attrs = append(attrs, slog.String("remote_addr", clampField(ev.RemoteAddr, 128)))
 	}
 	if ev.Command != "" {
 		attrs = append(attrs, slog.String("command", clampField(ev.Command, maxAuditFieldBytes)))
@@ -119,6 +176,20 @@ func (l *Logger) Log(ctx context.Context, ev Event) {
 		attrs = append(attrs, slog.String("error", clampField(ev.Error, maxAuditFieldBytes)))
 	}
 	l.slog.InfoContext(ctx, "audit", attrs...)
+}
+
+func expandHome(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", fmt.Errorf("resolve home directory for %q: %w", p, err)
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
 }
 
 func clampField(s string, maxBytes int) string {

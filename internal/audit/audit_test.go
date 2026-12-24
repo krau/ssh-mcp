@@ -57,3 +57,33 @@ func TestAuditNewFromPathRejectsSymlinkAndEnforces0600(t *testing.T) {
 		t.Fatalf("expected 0600 permissions on audit log, got %04o", perm)
 	}
 }
+
+func TestAuditExpandsHomeAndLogsRequestMeta(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	logger, closer, err := NewFromPath("~/sub-audit.jsonl")
+	if err != nil {
+		t.Fatalf("NewFromPath with tilde: %v", err)
+	}
+	ctx := WithRequestMeta(context.Background(), RequestMeta{
+		ClientID:   "sshmcp_c_test",
+		RemoteAddr: "203.0.113.42",
+	})
+	logger.Log(ctx, Event{
+		Tool:    "exec_command",
+		Host:    "vm1",
+		Command: "uptime",
+		Allowed: true,
+	})
+	_ = closer()
+
+	raw, err := os.ReadFile(filepath.Join(home, "sub-audit.jsonl"))
+	if err != nil {
+		t.Fatalf("read expanded audit file: %v", err)
+	}
+	out := string(raw)
+	if !strings.Contains(out, `"client_id":"sshmcp_c_test"`) || !strings.Contains(out, `"remote_addr":"203.0.113.42"`) {
+		t.Fatalf("expected client_id and remote_addr in audit output, got: %s", out)
+	}
+}
