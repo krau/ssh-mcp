@@ -449,8 +449,17 @@ func (p *Pool) WriteFile(ctx context.Context, host, remotePath string, content [
 
 	cleanupTmp := true
 	defer func() {
-		if cleanupTmp {
-			_ = sc.Remove(tmpPath)
+		if !cleanupTmp {
+			return
+		}
+		if err := sc.Remove(tmpPath); err != nil && opCtx.Err() != nil {
+			// sc was closed by cancellation; best-effort cleanup on a fresh short-lived SFTP session.
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanCancel()
+			if sc2, _, cleanup2, openErr := p.openSFTP(cleanCtx, host); openErr == nil {
+				_ = sc2.Remove(tmpPath)
+				cleanup2()
+			}
 		}
 	}()
 
