@@ -15,6 +15,7 @@ import (
 
 	"github.com/krau/ssh-mcp/internal/audit"
 	"github.com/krau/ssh-mcp/internal/config"
+	"github.com/krau/ssh-mcp/internal/oauth"
 	"github.com/krau/ssh-mcp/internal/policy"
 	"github.com/krau/ssh-mcp/internal/sshpool"
 )
@@ -358,5 +359,60 @@ func TestStreamableHTTPAndBearerAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with valid token, got %d", resp.StatusCode)
+	}
+}
+
+func TestStreamableHTTPWithOAuthChallenge(t *testing.T) {
+	srv, _, auditBuf := setupTestServer(t)
+	oauthSrv, err := oauth.New(oauth.Config{
+		AdminPassword: "oauth-admin-secret",
+		Audit:         audit.New(auditBuf),
+	})
+	if err != nil {
+		t.Fatalf("oauth.New: %v", err)
+	}
+
+	handler := NewHTTPHandler(srv, HTTPOptions{
+		AuthToken:                  "static-token",
+		OAuth:                      oauthSrv,
+		Stateless:                  true,
+		DisableLocalhostProtection: true,
+		Audit:                      audit.New(auditBuf),
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// Unauthenticated /mcp must return 401 with RFC 9728 resource_metadata hint.
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /mcp: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", resp.StatusCode)
+	}
+	wwwAuth := resp.Header.Get("WWW-Authenticate")
+	if !strings.Contains(wwwAuth, `resource_metadata="`+ts.URL+`/.well-known/oauth-protected-resource/mcp"`) {
+		t.Fatalf("unexpected WWW-Authenticate header: %q", wwwAuth)
+	}
+
+	// Well-known endpoints must be reachable on the same HTTP handler.
+	for _, ep := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server",
+	} {
+		r, err := http.Get(ts.URL + ep)
+		if err != nil {
+			t.Fatalf("GET %s: %v", ep, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", ep, r.StatusCode)
+		}
 	}
 }
