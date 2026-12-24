@@ -42,14 +42,18 @@ type HostStatus struct {
 	Load       *LoadAvg     `json:"load,omitempty"`
 	Memory     *MemoryUsage `json:"memory,omitempty"`
 	Disks      []DiskUsage  `json:"disks,omitempty"`
+	ExitCode   int          `json:"exit_code"`
+	Truncated  bool         `json:"truncated,omitempty"`
 	DurationMS int64        `json:"duration_ms"`
 }
 
-const statusProbeCommand = `printf '__HOSTNAME__\n'; hostname 2>/dev/null || true; ` +
-	`printf '__UPTIME__\n'; uptime 2>/dev/null || true; ` +
-	`printf '__LOADAVG__\n'; cat /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null || true; ` +
-	`printf '__MEMINFO__\n'; cat /proc/meminfo 2>/dev/null || free -b 2>/dev/null || true; ` +
-	`printf '__DISK__\n'; df -P -k 2>/dev/null || true`
+// Run under LC_ALL=C sh -c so non-English locales and non-POSIX login shells (e.g. csh/tcsh) work consistently.
+const statusProbeCommand = `sh -c 'LC_ALL=C; export LC_ALL; ` +
+	`printf "__HOSTNAME__\n"; hostname 2>/dev/null || true; ` +
+	`printf "__UPTIME__\n"; uptime 2>/dev/null || true; ` +
+	`printf "__LOADAVG__\n"; cat /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null || true; ` +
+	`printf "__MEMINFO__\n"; cat /proc/meminfo 2>/dev/null || free -b 2>/dev/null || true; ` +
+	`printf "__DISK__\n"; df -P -k 2>/dev/null || df -k 2>/dev/null || true'`
 
 // HostStatus collects a read-only snapshot of uptime, load, memory, and disk usage.
 func (p *Pool) HostStatus(ctx context.Context, host string, timeout time.Duration) (*HostStatus, error) {
@@ -58,7 +62,12 @@ func (p *Pool) HostStatus(ctx context.Context, host string, timeout time.Duratio
 		return nil, err
 	}
 	status := ParseHostStatus(host, res.Stdout)
+	status.ExitCode = res.ExitCode
+	status.Truncated = res.StdoutTruncated
 	status.DurationMS = res.DurationMS
+	if res.ExitCode != 0 && status.Hostname == "" && status.Uptime == "" {
+		return status, fmt.Errorf("status probe failed on %q with exit code %d", host, res.ExitCode)
+	}
 	return status, nil
 }
 
@@ -134,11 +143,12 @@ func parseLoadAvg(raw string) *LoadAvg {
 }
 
 func parseLoadFromUptime(uptime string) *LoadAvg {
-	idx := strings.Index(strings.ToLower(uptime), "load average")
+	lower := strings.ToLower(uptime)
+	idx := strings.Index(lower, "load average")
 	if idx < 0 {
 		return nil
 	}
-	part := uptime[idx:]
+	part := lower[idx:]
 	if colon := strings.IndexByte(part, ':'); colon >= 0 {
 		part = part[colon+1:]
 	}
@@ -173,8 +183,10 @@ func parseProcMemInfo(raw string) *MemoryUsage {
 	}
 	avail, hasAvail := vals["MemAvailable"]
 	if !hasAvail {
-		avail = min(vals["MemFree"]+vals["Buffers"]+vals["Cached"], total)
+		avail = vals["MemFree"] + vals["Buffers"] + vals["Cached"]
 	}
+	// Clamp unconditionally to guard against containerized /proc/meminfo anomalies.
+	avail = min(avail, total)
 	used := total - avail
 	return &MemoryUsage{
 		TotalBytes:     total,
@@ -185,8 +197,22 @@ func parseProcMemInfo(raw string) *MemoryUsage {
 }
 
 func parseFreeBytes(raw string) *MemoryUsage {
+	availCol := -1
 	for line := range strings.SplitSeq(raw, "\n") {
 		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "total" {
+			// Header row does not include the row label ("Mem:"), so values shift by +1.
+			for i, col := range fields {
+				if strings.EqualFold(col, "available") {
+					availCol = i + 1
+					break
+				}
+			}
+			continue
+		}
 		if len(fields) >= 4 && strings.HasPrefix(fields[0], "Mem:") {
 			total, err1 := strconv.ParseUint(fields[1], 10, 64)
 			used, err2 := strconv.ParseUint(fields[2], 10, 64)
@@ -194,13 +220,14 @@ func parseFreeBytes(raw string) *MemoryUsage {
 				return nil
 			}
 			var avail uint64
-			if len(fields) >= 7 {
-				if v, err := strconv.ParseUint(fields[6], 10, 64); err == nil {
-					avail = v
+			if availCol >= 0 && availCol < len(fields) {
+				if v, err := strconv.ParseUint(fields[availCol], 10, 64); err == nil {
+					avail = min(v, total)
 				}
 			} else if total >= used {
 				avail = total - used
 			}
+			used = min(used, total)
 			return &MemoryUsage{
 				TotalBytes:     total,
 				UsedBytes:      used,
@@ -215,24 +242,39 @@ func parseFreeBytes(raw string) *MemoryUsage {
 func parseDisks(raw string) []DiskUsage {
 	var disks []DiskUsage
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	var pendingFS string
+
 	for i, line := range lines {
-		if i == 0 || strings.TrimSpace(line) == "" {
+		trimmed := strings.TrimSpace(line)
+		if i == 0 || trimmed == "" {
 			continue // skip header
 		}
-		fields := strings.Fields(line)
+		fields := strings.Fields(trimmed)
+		// Handle wrapped 2-line df output (long filesystem name on line 1, numbers on line 2).
+		if len(fields) == 1 {
+			pendingFS = fields[0]
+			continue
+		}
+		if pendingFS != "" {
+			fields = append([]string{pendingFS}, fields...)
+			pendingFS = ""
+		}
 		if len(fields) < 6 {
 			continue
 		}
 		fs := fields[0]
-		// Skip virtual pseudo-filesystems to keep snapshot focused on real storage.
 		if isVirtualFS(fs) {
 			continue
 		}
 		totalKB, err1 := strconv.ParseUint(fields[1], 10, 64)
 		usedKB, err2 := strconv.ParseUint(fields[2], 10, 64)
-		availKB, err3 := strconv.ParseUint(fields[3], 10, 64)
+		availKBInt, err3 := strconv.ParseInt(fields[3], 10, 64)
 		if err1 != nil || err2 != nil || err3 != nil || totalKB == 0 {
 			continue
+		}
+		var availKB uint64
+		if availKBInt > 0 {
+			availKB = uint64(availKBInt)
 		}
 		pct := parsePercent(fields[4], usedKB, totalKB)
 		mount := strings.Join(fields[5:], " ")
@@ -250,7 +292,7 @@ func parseDisks(raw string) []DiskUsage {
 
 func isVirtualFS(fs string) bool {
 	switch fs {
-	case "tmpfs", "devtmpfs", "udev", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs", "fusectl", "configfs", "pstore", "securityfs", "none":
+	case "tmpfs", "devtmpfs", "devfs", "udev", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs", "fusectl", "configfs", "pstore", "securityfs", "none":
 		return true
 	}
 	return strings.HasPrefix(fs, "shm")

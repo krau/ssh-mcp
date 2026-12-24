@@ -43,7 +43,7 @@ func TestLimitedBuffer(t *testing.T) {
 	}
 }
 
-func TestParseHostStatusLinux(t *testing.T) {
+func TestParseHostStatusLinuxAndEdgeCases(t *testing.T) {
 	sample := `__HOSTNAME__
 web-01
 __UPTIME__
@@ -57,8 +57,10 @@ MemAvailable:    2000000 kB
 __DISK__
 Filesystem     1024-blocks      Used Available Capacity Mounted on
 tmpfs              4000000         0   4000000       0% /dev/shm
+devfs                    1         1         0     100% /dev
 /dev/vda1         40000000  10000000  30000000      25% /
-/dev/vdb1        100000000  80000000  20000000      80% /data
+/dev/mapper/very-long-vg-name-lv_data
+                 100000000 100500000   -500000     101% /data
 `
 	st := ParseHostStatus("prod-web", sample)
 	if st.Hostname != "web-01" {
@@ -71,13 +73,48 @@ tmpfs              4000000         0   4000000       0% /dev/shm
 		t.Fatalf("unexpected memory: %+v", st.Memory)
 	}
 	if len(st.Disks) != 2 {
-		t.Fatalf("expected 2 non-virtual disks, got %d: %+v", len(st.Disks), st.Disks)
+		t.Fatalf("expected 2 non-virtual disks (including wrapped 101%% disk), got %d: %+v", len(st.Disks), st.Disks)
 	}
 	if st.Disks[0].MountPoint != "/" || st.Disks[0].UsedPercent != 25 {
 		t.Fatalf("unexpected root disk: %+v", st.Disks[0])
 	}
-	if st.Disks[1].MountPoint != "/data" || st.Disks[1].UsedPercent != 80 {
+	if st.Disks[1].MountPoint != "/data" || st.Disks[1].AvailableBytes != 0 || st.Disks[1].UsedPercent != 101 {
 		t.Fatalf("unexpected /data disk: %+v", st.Disks[1])
+	}
+}
+
+func TestParseProcMemInfoOverflowClamp(t *testing.T) {
+	// Containerized kernels can report MemAvailable > MemTotal; must clamp without uint64 underflow.
+	mem := parseProcMemInfo("MemTotal: 1000 kB\nMemAvailable: 2000 kB\n")
+	if mem == nil || mem.UsedBytes != 0 || mem.AvailableBytes != 1000*1024 || mem.UsedPercent != 0 {
+		t.Fatalf("expected clamped memory usage, got %+v", mem)
+	}
+}
+
+func TestParseLoadFromUptimeUnicode(t *testing.T) {
+	// Uppercase dotted İ expands in UTF-8 when lowercased; must not panic or mis-slice.
+	load := parseLoadFromUptime("İİİİ 12:00 up 1 day, load average: 1.25, 0.75, 0.50")
+	if load == nil || load.Load1 != 1.25 || load.Load5 != 0.75 || load.Load15 != 0.50 {
+		t.Fatalf("unexpected load: %+v", load)
+	}
+}
+
+func TestParseFreeBytesHeaderAware(t *testing.T) {
+	// Older procps `free -b` has no `available` column (col 6 is cached).
+	oldFree := `              total        used        free      shared     buffers      cached
+Mem:           1000         400         600           0          50         150
+`
+	mem := parseFreeBytes(oldFree)
+	if mem == nil || mem.AvailableBytes != 600 || mem.UsedBytes != 400 {
+		t.Fatalf("unexpected old free parse: %+v", mem)
+	}
+
+	modernFree := `              total        used        free      shared  buff/cache   available
+Mem:           1000         300         200          10         500         650
+`
+	mem2 := parseFreeBytes(modernFree)
+	if mem2 == nil || mem2.AvailableBytes != 650 || mem2.UsedBytes != 300 {
+		t.Fatalf("unexpected modern free parse: %+v", mem2)
 	}
 }
 
@@ -174,14 +211,14 @@ func TestPoolExecReuseAndKnownHosts(t *testing.T) {
 							_ = ssh.Unmarshal(req.Payload, &payload)
 							_ = req.Reply(true, nil)
 
-							switch {
-							case payload.Command == "echo hello":
+							switch payload.Command {
+							case "echo hello":
 								_, _ = io.WriteString(ch, "hello\n")
 								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-							case payload.Command == "fail":
+							case "fail":
 								_, _ = io.WriteString(ch.Stderr(), "boom\n")
 								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{42}))
-							case payload.Command == "big":
+							case "big":
 								_, _ = io.WriteString(ch, strings.Repeat("x", 100))
 								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 							}
@@ -230,6 +267,13 @@ hosts:
 		t.Fatalf("unexpected res1: %+v", res1)
 	}
 
+	// Canceled caller context must fail immediately without evicting the healthy pooled connection.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := pool.Exec(canceledCtx, "local", "echo hello", 5*time.Second, 32); err == nil {
+		t.Fatal("expected canceled context to return error")
+	}
+
 	res2, err := pool.Exec(context.Background(), "local", "fail", 5*time.Second, 32)
 	if err != nil {
 		t.Fatalf("exec 2 failed: %v", err)
@@ -246,8 +290,16 @@ hosts:
 		t.Fatalf("expected truncated 20-byte stdout, got len=%d truncated=%v", len(res3.Stdout), res3.StdoutTruncated)
 	}
 
-	// Verify connection reuse: 3 exec calls should have dialed only 1 SSH connection.
+	// Verify connection reuse: 3 exec calls + 1 canceled call should have dialed only 1 SSH connection.
 	if got := connCount.Load(); got != 1 {
-		t.Fatalf("expected 1 pooled SSH connection reused across 3 calls, got %d", got)
+		t.Fatalf("expected 1 pooled SSH connection reused, got %d", got)
+	}
+
+	// Closing twice must be idempotent.
+	if err := pool.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
 	}
 }
