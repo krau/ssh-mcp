@@ -1,0 +1,63 @@
+# ssh-mcp 示例配置文件
+# 复制为 hosts.yaml 并按实际环境修改
+
+defaults:
+  known_hosts_path: ~/.ssh/known_hosts
+  connect_timeout: 10s
+  idle_timeout: 5m
+  exec_timeout: 30s
+  max_output_bytes: 65536     # stdout / stderr 各自最大 64 KiB
+  max_file_bytes: 1048576     # read_file / write_file 最大 1 MiB
+  # 追加到内置高危规则之外的全局正则黑名单
+  denylist:
+    - '(?i)\b(curl|wget)\b.*\|\s*(ba|z|da)?sh\b'
+
+hosts:
+  # 1. 生产节点：只读模式（默认），仅允许安全查询命令与白名单日志读取
+  prod-web-1:
+    host: 192.168.10.11
+    port: 22
+    user: ops
+    key_path: ~/.ssh/id_ed25519
+    # 若私钥加密，可通过环境变量提供口令（切勿明文写入配置）
+    # key_passphrase_env: SSH_KEY_PASSPHRASE
+    description: Production Nginx front-end node
+    tags: [prod, web, nginx]
+    mode: readonly
+    allowed_paths:
+      - /var/log/nginx
+      - /etc/nginx/nginx.conf
+
+  # 2. 发布节点：白名单模式，仅允许匹配正则的运维动作及指定目录读写
+  app-deploy:
+    host: 192.168.10.20
+    port: 2222
+    user: deploy
+    key_path: ~/.ssh/deploy_ed25519
+    description: Application server with restricted deployment commands
+    tags: [prod, app]
+    mode: allowlist
+    allowlist:
+      - '^systemctl (status|restart|reload) myapp$'
+      - '^journalctl -u myapp\b'
+      - '^docker (ps|logs|inspect)\b'
+    denylist:
+      - '--privileged'
+    allowed_paths:
+      - /srv/myapp/config
+      - /var/log/myapp
+
+  # 3. 实验/开发机：完整模式（仍受内置高危命令黑名单约束），使用 ssh-agent
+  lab-dev:
+    host: 10.0.0.50
+    port: 22
+    user: dev
+    use_agent: true
+    description: Ephemeral development VM
+    tags: [dev, lab]
+    mode: full
+    allowed_paths:
+      - /tmp/workspace
+      - /home/dev/project
+    # 仅在临时测试环境显式跳过 known_hosts 校验（默认 false）
+    insecure_ignore_host_key: false
