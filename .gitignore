@@ -1,0 +1,4 @@
+/ssh-mcp
+hosts.yaml
+*.log
+*.jsonl
