@@ -399,6 +399,29 @@ func TestStreamableHTTPWithOAuthChallenge(t *testing.T) {
 	if !strings.Contains(wwwAuth, `resource_metadata="`+ts.URL+`/.well-known/oauth-protected-resource/mcp"`) {
 		t.Fatalf("unexpected WWW-Authenticate header: %q", wwwAuth)
 	}
+	if resp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected CORS Access-Control-Allow-Origin on 401 /mcp response, got %q", resp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	if !strings.Contains(resp.Header.Get("Access-Control-Expose-Headers"), "WWW-Authenticate") {
+		t.Fatalf("expected WWW-Authenticate in Access-Control-Expose-Headers, got %q", resp.Header.Get("Access-Control-Expose-Headers"))
+	}
+
+	// Authenticated POST /mcp must also include CORS headers and populate audit metadata.
+	reqOK, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Accept", "application/json, text/event-stream")
+	reqOK.Header.Set("Authorization", "Bearer static-token")
+	respOK, err := http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatalf("authenticated POST /mcp: %v", err)
+	}
+	respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated POST /mcp, got %d", respOK.StatusCode)
+	}
+	if respOK.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected CORS header on 200 POST /mcp, got %q", respOK.Header.Get("Access-Control-Allow-Origin"))
+	}
 
 	// Well-known endpoints must be reachable on the same HTTP handler.
 	for _, ep := range []string{
@@ -414,5 +437,53 @@ func TestStreamableHTTPWithOAuthChallenge(t *testing.T) {
 		if r.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s expected 200, got %d", ep, r.StatusCode)
 		}
+	}
+}
+
+func TestResolveTimeoutSubSecondCap(t *testing.T) {
+	got, err := resolveTimeout(1, 30*time.Second, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("resolveTimeout: %v", err)
+	}
+	if got != 500*time.Millisecond {
+		t.Fatalf("expected 500ms cap, got %v", got)
+	}
+
+	gotDefault, err := resolveTimeout(0, 30*time.Second, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("resolveTimeout default: %v", err)
+	}
+	if gotDefault != 500*time.Millisecond {
+		t.Fatalf("expected fallback clamped to 500ms cap, got %v", gotDefault)
+	}
+}
+
+func TestBearerAuthFailureRateLimiting(t *testing.T) {
+	srv, _, auditBuf := setupTestServer(t)
+	handler := NewHTTPHandler(srv, HTTPOptions{
+		AuthToken:                  "real-secret",
+		Stateless:                  true,
+		DisableLocalhostProtection: true,
+		Audit:                      audit.New(auditBuf),
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	var got429 bool
+	for range 25 {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer wrong")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected repeated invalid Bearer attempts to trigger 429 rate limit")
 	}
 }

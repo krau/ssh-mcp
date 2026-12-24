@@ -348,17 +348,23 @@ func resolveTimeout(seconds int, fallback, maxCap time.Duration) (time.Duration,
 	if seconds < 0 {
 		return 0, fmt.Errorf("timeout_seconds must be >= 0, got %d", seconds)
 	}
-	if seconds == 0 {
-		return fallback, nil
-	}
 	if maxCap <= 0 {
 		maxCap = config.DefaultMaxExecTimeout
 	}
-	maxSeconds := int(maxCap / time.Second)
-	if maxSeconds > 0 && seconds > maxSeconds {
+	if seconds == 0 {
+		if fallback > maxCap {
+			return maxCap, nil
+		}
+		return fallback, nil
+	}
+	if int64(seconds) > int64(maxCap/time.Second) {
 		return maxCap, nil
 	}
-	return time.Duration(seconds) * time.Second, nil
+	req := time.Duration(seconds) * time.Second
+	if req > maxCap {
+		return maxCap, nil
+	}
+	return req, nil
 }
 
 func resolveLimit(requested, capLimit int, field string) (int, error) {
