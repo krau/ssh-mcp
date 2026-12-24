@@ -20,6 +20,7 @@ import (
 	"github.com/krau/ssh-mcp/internal/audit"
 	"github.com/krau/ssh-mcp/internal/config"
 	"github.com/krau/ssh-mcp/internal/mcpserver"
+	"github.com/krau/ssh-mcp/internal/oauth"
 	"github.com/krau/ssh-mcp/internal/policy"
 	"github.com/krau/ssh-mcp/internal/sshpool"
 )
@@ -39,8 +40,14 @@ func run() error {
 		configPath                 = flag.String("config", envOrDefault("SSH_MCP_CONFIG", "hosts.yaml"), "Path to hosts YAML config file")
 		transport                  = flag.String("transport", envOrDefault("SSH_MCP_TRANSPORT", "stdio"), "Transport mode: stdio or http")
 		listenAddr                 = flag.String("listen", envOrDefault("SSH_MCP_LISTEN", "127.0.0.1:8080"), "Listen address for http transport")
-		authToken                  = flag.String("auth-token", os.Getenv("SSH_MCP_AUTH_TOKEN"), "Optional Bearer token for http transport (prefer SSH_MCP_AUTH_TOKEN env var)")
-		allowUnauthenticated       = flag.Bool("allow-unauthenticated", envBool("SSH_MCP_ALLOW_UNAUTHENTICATED"), "Explicitly allow HTTP mode without auth token on non-loopback or reverse-proxied listeners")
+		authToken                  = flag.String("auth-token", os.Getenv("SSH_MCP_AUTH_TOKEN"), "Optional static Bearer token for http transport (prefer SSH_MCP_AUTH_TOKEN env var)")
+		allowUnauthenticated       = flag.Bool("allow-unauthenticated", envBool("SSH_MCP_ALLOW_UNAUTHENTICATED"), "Explicitly allow HTTP mode without auth on non-loopback or reverse-proxied listeners")
+		enableOAuth                = flag.Bool("oauth", envBool("SSH_MCP_OAUTH"), "Enable built-in MCP OAuth 2.1 server (RFC 9728/8414/7591 + PKCE) for Gemini/Claude/ChatGPT connectors")
+		publicURL                  = flag.String("public-url", os.Getenv("SSH_MCP_PUBLIC_URL"), "External public base URL for OAuth metadata (defaults to request Host/X-Forwarded-Proto)")
+		oauthPassword              = flag.String("oauth-password", os.Getenv("SSH_MCP_OAUTH_PASSWORD"), "Admin password for OAuth consent page (defaults to auth-token when unset)")
+		oauthClientID              = flag.String("oauth-client-id", os.Getenv("SSH_MCP_OAUTH_CLIENT_ID"), "Optional pre-registered OAuth client_id")
+		oauthClientSecret          = flag.String("oauth-client-secret", os.Getenv("SSH_MCP_OAUTH_CLIENT_SECRET"), "Optional pre-registered OAuth client_secret")
+		oauthRedirectURIs          = flag.String("oauth-redirect-uris", os.Getenv("SSH_MCP_OAUTH_REDIRECT_URIS"), "Optional comma-separated allowed redirect URIs for static OAuth client")
 		auditLogPath               = flag.String("audit-log", os.Getenv("SSH_MCP_AUDIT_LOG"), "Path to JSON audit log file (defaults to stderr)")
 		stateless                  = flag.Bool("stateless", envBool("SSH_MCP_STATELESS"), "Run Streamable HTTP in stateless mode")
 		disableLocalhostProtection = flag.Bool("disable-localhost-protection", envBool("SSH_MCP_DISABLE_LOCALHOST_PROTECTION"), "Allow non-localhost Host headers on loopback (needed behind reverse proxies like cloudflared)")
@@ -96,14 +103,40 @@ func run() error {
 		if token != "" && strings.TrimSpace(token) == "" {
 			return errors.New("auth-token cannot be whitespace-only")
 		}
-		if token == "" && !*allowUnauthenticated {
+
+		var oauthSrv *oauth.Server
+		useOAuth := *enableOAuth || strings.TrimSpace(*oauthClientID) != "" || strings.TrimSpace(*oauthPassword) != ""
+		if useOAuth {
+			adminPass := *oauthPassword
+			if adminPass == "" {
+				adminPass = token
+			}
+			var redirects []string
+			if strings.TrimSpace(*oauthRedirectURIs) != "" {
+				redirects = strings.Split(*oauthRedirectURIs, ",")
+			}
+			oauthSrv, err = oauth.New(oauth.Config{
+				PublicURL:          *publicURL,
+				AdminPassword:      adminPass,
+				StaticClientID:     *oauthClientID,
+				StaticClientSecret: *oauthClientSecret,
+				StaticRedirectURIs: redirects,
+				Audit:              auditLogger,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		if token == "" && oauthSrv == nil && !*allowUnauthenticated {
 			if *disableLocalhostProtection || !isLoopbackListenAddr(*listenAddr) {
-				return errors.New("refusing to expose unauthenticated HTTP endpoint on non-loopback or proxied listener (set SSH_MCP_AUTH_TOKEN or pass --allow-unauthenticated)")
+				return errors.New("refusing to expose unauthenticated HTTP endpoint on non-loopback or proxied listener (set SSH_MCP_AUTH_TOKEN, enable --oauth, or pass --allow-unauthenticated)")
 			}
 		}
 
 		handler := mcpserver.NewHTTPHandler(server, mcpserver.HTTPOptions{
 			AuthToken:                  token,
+			OAuth:                      oauthSrv,
 			Stateless:                  *stateless,
 			DisableLocalhostProtection: *disableLocalhostProtection,
 			Audit:                      auditLogger,
@@ -122,7 +155,12 @@ func run() error {
 		errCh := make(chan error, 1)
 		go func() {
 			authState := "disabled"
-			if token != "" {
+			switch {
+			case oauthSrv != nil && token != "":
+				authState = "oauth+bearer-token"
+			case oauthSrv != nil:
+				authState = "oauth"
+			case token != "":
 				authState = "bearer-token"
 			}
 			fmt.Fprintf(os.Stderr, "ssh-mcp %s listening on http://%s/mcp (auth=%s, hosts=%d)\n", version, *listenAddr, authState, len(cfg.Hosts))
