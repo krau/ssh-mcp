@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -21,36 +22,49 @@ func makePKCE(verifier string) string {
 
 var csrfInputRe = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
 
-func TestOAuthDiscoveryAndDynamicIssuer(t *testing.T) {
-	srv, err := New(Config{AdminPassword: "test-admin-secret"})
+func TestOAuthDiscoveryAndProxyHeaderTrust(t *testing.T) {
+	// Default (TrustProxyHeaders=false): ignore spoofed X-Forwarded-* headers.
+	strictSrv, err := New(Config{AdminPassword: "test-admin-secret"})
 	if err != nil {
-		t.Fatalf("New oauth server: %v", err)
+		t.Fatalf("New strict oauth server: %v", err)
 	}
-	mux := http.NewServeMux()
-	srv.RegisterRoutes(mux)
+	strictMux := http.NewServeMux()
+	strictSrv.RegisterRoutes(strictMux)
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp", nil)
-	req.Host = "demo.trycloudflare.com"
+	req.Host = "127.0.0.1:8080"
 	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "evil.example.com")
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
+	strictMux.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	var prm map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &prm); err != nil {
+	var strictPRM map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &strictPRM); err != nil {
 		t.Fatalf("decode PRM: %v", err)
 	}
-	if prm["resource"] != "https://demo.trycloudflare.com/mcp" {
-		t.Fatalf("unexpected resource: %v", prm["resource"])
+	if strictPRM["resource"] != "http://127.0.0.1:8080/mcp" {
+		t.Fatalf("expected untrusted proxy headers to be ignored, got resource=%v", strictPRM["resource"])
 	}
+
+	// Explicit TrustProxyHeaders=true: derive from X-Forwarded-Proto / Host.
+	proxySrv, err := New(Config{
+		AdminPassword:     "test-admin-secret",
+		TrustProxyHeaders: true,
+	})
+	if err != nil {
+		t.Fatalf("New proxy oauth server: %v", err)
+	}
+	proxyMux := http.NewServeMux()
+	proxySrv.RegisterRoutes(proxyMux)
 
 	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/.well-known/oauth-authorization-server", nil)
 	req2.Host = "demo.trycloudflare.com"
 	req2.Header.Set("X-Forwarded-Proto", "https")
 	rec2 := httptest.NewRecorder()
-	mux.ServeHTTP(rec2, req2)
+	proxyMux.ServeHTTP(rec2, req2)
 
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec2.Code)
@@ -68,9 +82,33 @@ func TestOAuthDiscoveryAndDynamicIssuer(t *testing.T) {
 	if _, hasEmptyJWKS := asMeta["jwks_uri"]; hasEmptyJWKS {
 		t.Fatalf("jwks_uri should be omitted when unset, got: %v", asMeta["jwks_uri"])
 	}
+
+	// Explicit PublicURL always overrides any Host or X-Forwarded-* headers.
+	pinnedSrv, err := New(Config{
+		PublicURL:         "https://pinned.example.com",
+		TrustProxyHeaders: true,
+		AdminPassword:     "test-admin-secret",
+	})
+	if err != nil {
+		t.Fatalf("New pinned oauth server: %v", err)
+	}
+	pinnedMux := http.NewServeMux()
+	pinnedSrv.RegisterRoutes(pinnedMux)
+
+	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/.well-known/oauth-authorization-server", nil)
+	req3.Host = "evil.example.com"
+	req3.Header.Set("X-Forwarded-Host", "evil.example.com")
+	req3.Header.Set("X-Forwarded-Proto", "http")
+	rec3 := httptest.NewRecorder()
+	pinnedMux.ServeHTTP(rec3, req3)
+	var pinnedMeta map[string]any
+	_ = json.Unmarshal(rec3.Body.Bytes(), &pinnedMeta)
+	if pinnedMeta["issuer"] != "https://pinned.example.com" {
+		t.Fatalf("expected pinned PublicURL issuer, got %v", pinnedMeta["issuer"])
+	}
 }
 
-func TestOAuthFullDCRPKCEAndRestartResilientRefresh(t *testing.T) {
+func TestOAuthFullDCRPKCERotationAndReuseDetection(t *testing.T) {
 	srv, err := New(Config{
 		AdminPassword: "super-secret-password",
 	})
@@ -82,7 +120,6 @@ func TestOAuthFullDCRPKCEAndRestartResilientRefresh(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	// Disable automatic redirect following so we can inspect 302 Location headers.
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -206,9 +243,14 @@ func TestOAuthFullDCRPKCEAndRestartResilientRefresh(t *testing.T) {
 		t.Fatalf("unexpected token response status=%d tokens=%+v", tokResp.StatusCode, tokens)
 	}
 
-	// Verify access token.
-	if cid, ok := srv.VerifyAccessToken(tokens.AccessToken); !ok || cid != reg.ClientID {
+	// Verify access token audience against matching vs foreign request host.
+	goodReq := httptest.NewRequest(http.MethodPost, ts.URL+"/mcp", nil)
+	if cid, ok := srv.VerifyAccessTokenForRequest(goodReq, tokens.AccessToken); !ok || cid != reg.ClientID {
 		t.Fatalf("expected valid access token for %q, got cid=%q ok=%v", reg.ClientID, cid, ok)
+	}
+	foreignReq := httptest.NewRequest(http.MethodPost, "https://other.example.com/mcp", nil)
+	if _, ok := srv.VerifyAccessTokenForRequest(foreignReq, tokens.AccessToken); ok {
+		t.Fatal("expected access token with mismatched aud/resource to be rejected")
 	}
 
 	// Code replay must fail.
@@ -221,21 +263,8 @@ func TestOAuthFullDCRPKCEAndRestartResilientRefresh(t *testing.T) {
 		t.Fatalf("expected 400 on code replay, got %d", replayResp.StatusCode)
 	}
 
-	// 6. Simulate server restart: new Server instance with same AdminPassword should
-	// still accept BOTH the access token and public client refresh token!
-	srvRestarted, err := New(Config{AdminPassword: "super-secret-password"})
-	if err != nil {
-		t.Fatalf("New restarted: %v", err)
-	}
-	if _, ok := srvRestarted.VerifyAccessToken(tokens.AccessToken); !ok {
-		t.Fatal("access token should survive restart with same AdminPassword")
-	}
-	mux2 := http.NewServeMux()
-	srvRestarted.RegisterRoutes(mux2)
-	ts2 := httptest.NewServer(mux2)
-	defer ts2.Close()
-
-	refResp, err := client.PostForm(ts2.URL+"/oauth/token", url.Values{
+	// 6. Refresh token rotation: rt1 -> rt2.
+	refResp, err := client.PostForm(ts.URL+"/oauth/token", url.Values{
 		"grant_type":    {"refresh_token"},
 		"client_id":     {reg.ClientID},
 		"refresh_token": {tokens.RefreshToken},
@@ -243,21 +272,48 @@ func TestOAuthFullDCRPKCEAndRestartResilientRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("refresh POST: %v", err)
 	}
-	var refreshed tokenResponse
-	if err := json.NewDecoder(refResp.Body).Decode(&refreshed); err != nil {
-		t.Fatalf("decode refreshed: %v", err)
-	}
+	var rotated tokenResponse
+	_ = json.NewDecoder(refResp.Body).Decode(&rotated)
 	refResp.Body.Close()
-	if refResp.StatusCode != http.StatusOK || refreshed.AccessToken == "" {
-		t.Fatalf("expected 200 refreshed token after restart, got %d", refResp.StatusCode)
+	if refResp.StatusCode != http.StatusOK || rotated.RefreshToken == "" || rotated.RefreshToken == tokens.RefreshToken {
+		t.Fatalf("expected rotated refresh token, status=%d rotated=%+v", refResp.StatusCode, rotated)
+	}
+
+	// 7. Replaying old rt1 must fail AND revoke the entire family (including rt2).
+	reuseResp, err := client.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {reg.ClientID},
+		"refresh_token": {tokens.RefreshToken},
+	})
+	if err != nil {
+		t.Fatalf("reuse POST: %v", err)
+	}
+	reuseResp.Body.Close()
+	if reuseResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on refresh token reuse, got %d", reuseResp.StatusCode)
+	}
+
+	revokedResp, err := client.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {reg.ClientID},
+		"refresh_token": {rotated.RefreshToken},
+	})
+	if err != nil {
+		t.Fatalf("post-revocation POST: %v", err)
+	}
+	revokedResp.Body.Close()
+	if revokedResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 after family revocation, got %d", revokedResp.StatusCode)
 	}
 }
 
-func TestOAuthStaticConfidentialClient(t *testing.T) {
+func TestOAuthStateFilePersistenceAcrossRestart(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "oauth-state.json")
+	pubURL := "https://mcp.example.com"
 	srv, err := New(Config{
-		AdminPassword:      "admin-pass",
-		StaticClientID:     "gemini-static",
-		StaticClientSecret: "gemini-secret",
+		PublicURL:     pubURL,
+		AdminPassword: "persist-password",
+		StateFile:     statePath,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -270,6 +326,128 @@ func TestOAuthStaticConfidentialClient(t *testing.T) {
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	redirectURI := "https://gemini.google.com/oauth/callback"
+	regResp, err := client.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(
+		`{"client_name":"Gemini","redirect_uris":["`+redirectURI+`"],"token_endpoint_auth_method":"none"}`,
+	))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	var reg registerResponse
+	_ = json.NewDecoder(regResp.Body).Decode(&reg)
+	regResp.Body.Close()
+
+	verifier := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {makePKCE(verifier)},
+		"code_challenge_method": {"S256"},
+	}
+	getResp, _ := client.Get(ts.URL + "/oauth/authorize?" + q.Encode())
+	body, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	q.Set("csrf_token", string(csrfInputRe.FindSubmatch(body)[1]))
+	q.Set("decision", "approve")
+	q.Set("password", "persist-password")
+	postReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/oauth/authorize", strings.NewReader(q.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range getResp.Cookies() {
+		postReq.AddCookie(c)
+	}
+	postResp, _ := client.Do(postReq)
+	loc, _ := url.Parse(postResp.Header.Get("Location"))
+	postResp.Body.Close()
+
+	tokResp, _ := client.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {reg.ClientID},
+		"code":          {loc.Query().Get("code")},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+	})
+	var tokens tokenResponse
+	_ = json.NewDecoder(tokResp.Body).Decode(&tokens)
+	tokResp.Body.Close()
+
+	// Restart with same StateFile.
+	srv2, err := New(Config{
+		PublicURL:     pubURL,
+		AdminPassword: "persist-password",
+		StateFile:     statePath,
+	})
+	if err != nil {
+		t.Fatalf("New restarted: %v", err)
+	}
+	mux2 := http.NewServeMux()
+	srv2.RegisterRoutes(mux2)
+	ts2 := httptest.NewServer(mux2)
+	defer ts2.Close()
+
+	// Refresh succeeds after restart with persisted state.
+	refResp, err := client.PostForm(ts2.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {reg.ClientID},
+		"refresh_token": {tokens.RefreshToken},
+	})
+	if err != nil {
+		t.Fatalf("refresh after restart: %v", err)
+	}
+	refResp.Body.Close()
+	if refResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on refresh after restart with state file, got %d", refResp.StatusCode)
+	}
+
+	// Replaying pre-restart refresh token is still caught after restart.
+	replayResp, _ := client.PostForm(ts2.URL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {reg.ClientID},
+		"refresh_token": {tokens.RefreshToken},
+	})
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on replayed refresh token after restart, got %d", replayResp.StatusCode)
+	}
+}
+
+func TestOAuthStaticClientRequiresRedirectURIs(t *testing.T) {
+	if _, err := New(Config{
+		AdminPassword:      "admin-pass",
+		StaticClientID:     "gemini-static",
+		StaticClientSecret: "gemini-secret",
+	}); err == nil {
+		t.Fatal("expected New to reject StaticClientID without StaticRedirectURIs")
+	}
+
+	srv, err := New(Config{
+		AdminPassword:      "admin-pass",
+		StaticClientID:     "gemini-static",
+		StaticClientSecret: "gemini-secret",
+		StaticRedirectURIs: []string{"https://example.com/callback"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	// Unregistered redirect_uri must be rejected.
+	badGet, _ := client.Get(ts.URL + "/oauth/authorize?" + url.Values{
+		"response_type": {"code"},
+		"client_id":     {"gemini-static"},
+		"redirect_uri":  {"https://evil.example.com/steal"},
+	}.Encode())
+	badGet.Body.Close()
+	if badGet.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unregistered redirect_uri, got %d", badGet.StatusCode)
+	}
+
 	redirectURI := "https://example.com/callback"
 	q := url.Values{
 		"response_type": {"code"},
@@ -328,5 +506,120 @@ func TestOAuthStaticConfidentialClient(t *testing.T) {
 	okTok.Body.Close()
 	if okTok.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with valid Basic client_secret, got %d", okTok.StatusCode)
+	}
+}
+
+func TestOAuthTokenAuthMethodEnforcement(t *testing.T) {
+	srv, err := New(Config{AdminPassword: "admin-pass"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Register a client_secret_basic client.
+	regResp, err := http.Post(ts.URL+"/oauth/register", "application/json", strings.NewReader(
+		`{"client_name":"BasicOnly","redirect_uris":["https://example.com/cb"],"token_endpoint_auth_method":"client_secret_basic"}`,
+	))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	var reg registerResponse
+	_ = json.NewDecoder(regResp.Body).Decode(&reg)
+	regResp.Body.Close()
+
+	// Sending secret via POST body instead of Basic must be rejected with 401.
+	badResp, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {reg.ClientID},
+		"client_secret": {reg.ClientSecret},
+		"code":          {"dummy"},
+		"redirect_uri":  {"https://example.com/cb"},
+	})
+	if err != nil {
+		t.Fatalf("token POST: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when client_secret_basic client uses POST secret, got %d", badResp.StatusCode)
+	}
+}
+
+func TestOAuthDisableDCRAndAuthorizedClientProtectedFromEviction(t *testing.T) {
+	// DisableDCR omits registration_endpoint and returns 403.
+	disabledSrv, err := New(Config{
+		AdminPassword: "pw",
+		DisableDCR:    true,
+	})
+	if err != nil {
+		t.Fatalf("New disabled DCR: %v", err)
+	}
+	mux := http.NewServeMux()
+	disabledSrv.RegisterRoutes(mux)
+
+	metaReq := httptest.NewRequest(http.MethodGet, "http://localhost/.well-known/oauth-authorization-server", nil)
+	metaRec := httptest.NewRecorder()
+	mux.ServeHTTP(metaRec, metaReq)
+	var meta map[string]any
+	_ = json.Unmarshal(metaRec.Body.Bytes(), &meta)
+	if _, hasReg := meta["registration_endpoint"]; hasReg {
+		t.Fatalf("expected registration_endpoint to be omitted when DCR is disabled, got %v", meta["registration_endpoint"])
+	}
+
+	regReq := httptest.NewRequest(http.MethodPost, "http://localhost/oauth/register", strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`))
+	regRec := httptest.NewRecorder()
+	mux.ServeHTTP(regRec, regReq)
+	if regRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when DCR disabled, got %d", regRec.Code)
+	}
+
+	// Authorized client must NOT be evicted when DCR table is full of unauthorized clients.
+	srv, err := New(Config{AdminPassword: "pw"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.mu.Lock()
+	srv.clients["auth-client"] = &registeredClient{ClientID: "auth-client", Authorized: true}
+	srv.dynamicOrder = append(srv.dynamicOrder, "auth-client")
+	for i := range maxDynamicClients - 1 {
+		id := "unauth-" + makePKCE(string(rune(i+1)))[:12]
+		srv.clients[id] = &registeredClient{ClientID: id, Authorized: false}
+		srv.dynamicOrder = append(srv.dynamicOrder, id)
+	}
+	evicted := srv.evictOldestUnauthorizedClientLocked()
+	_, stillPresent := srv.clients["auth-client"]
+	srv.mu.Unlock()
+
+	if !evicted || !stillPresent {
+		t.Fatalf("expected unauthorized client to be evicted while keeping authorized client (evicted=%v stillPresent=%v)", evicted, stillPresent)
+	}
+}
+
+func TestOAuthRateLimiting(t *testing.T) {
+	srv, err := New(Config{AdminPassword: "pw"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+
+	var got429 bool
+	for range 15 {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/oauth/register", strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`))
+		req.RemoteAddr = "203.0.113.10:12345"
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			got429 = true
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("expected Retry-After header on 429")
+			}
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected /oauth/register rate limiter to trigger 429 after burst")
 	}
 }
