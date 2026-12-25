@@ -26,6 +26,7 @@ const (
 type Dependencies struct {
 	Config  *config.Config
 	Policy  *policy.Engine
+	State   *RuntimeState
 	Runner  sshpool.Runner
 	Audit   *audit.Logger
 	Version string
@@ -84,6 +85,11 @@ func New(deps Dependencies) *mcp.Server {
 }
 
 func registerTools(s *mcp.Server, deps Dependencies) {
+	state := deps.State
+	if state == nil {
+		state = NewRuntimeState(deps.Config, deps.Policy)
+	}
+
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_hosts",
 		Description: "List configured SSH hosts and their non-sensitive metadata (alias, address, port, user, tags, mode, allowed_paths).",
@@ -93,7 +99,8 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listHostsInput) (*mcp.CallToolResult, ListHostsOutput, error) {
 		start := time.Now()
-		hosts := deps.Config.PublicHosts()
+		cfg, _ := state.Current()
+		hosts := cfg.PublicHosts()
 		deps.Audit.Log(ctx, audit.Event{
 			Tool:       "list_hosts",
 			DurationMS: time.Since(start).Milliseconds(),
@@ -111,8 +118,9 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ExecCommandInput) (*mcp.CallToolResult, *sshpool.ExecResult, error) {
 		start := time.Now()
+		cfg, pol := state.Current()
 
-		normalizedCmd, err := deps.Policy.CheckCommand(in.Host, in.Command)
+		normalizedCmd, err := pol.CheckCommand(in.Host, in.Command)
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "exec_command",
@@ -125,7 +133,7 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			return nil, nil, err
 		}
 
-		timeout, err := resolveTimeout(in.TimeoutSeconds, deps.Config.Defaults.ExecTimeout.Std(), deps.Config.Defaults.MaxExecTimeout.Std())
+		timeout, err := resolveTimeout(in.TimeoutSeconds, cfg.Defaults.ExecTimeout.Std(), cfg.Defaults.MaxExecTimeout.Std())
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "exec_command",
@@ -138,7 +146,7 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			return nil, nil, err
 		}
 
-		maxOut, err := resolveLimit(in.MaxOutputBytes, deps.Config.Defaults.MaxOutputBytes, "max_output_bytes")
+		maxOut, err := resolveLimit(in.MaxOutputBytes, cfg.Defaults.MaxOutputBytes, "max_output_bytes")
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "exec_command",
@@ -184,7 +192,8 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in HostStatusInput) (*mcp.CallToolResult, *sshpool.HostStatus, error) {
 		start := time.Now()
-		if _, ok := deps.Config.Host(in.Host); !ok {
+		cfg, _ := state.Current()
+		if _, ok := cfg.Host(in.Host); !ok {
 			err := fmt.Errorf("unknown host %q", in.Host)
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "host_status",
@@ -196,7 +205,7 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			return nil, nil, err
 		}
 
-		timeout, err := resolveTimeout(in.TimeoutSeconds, deps.Config.Defaults.ExecTimeout.Std(), deps.Config.Defaults.MaxExecTimeout.Std())
+		timeout, err := resolveTimeout(in.TimeoutSeconds, cfg.Defaults.ExecTimeout.Std(), cfg.Defaults.MaxExecTimeout.Std())
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "host_status",
@@ -240,8 +249,9 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ReadFileInput) (*mcp.CallToolResult, *sshpool.ReadFileResult, error) {
 		start := time.Now()
+		cfg, pol := state.Current()
 
-		cleanedPath, err := deps.Policy.CheckReadFile(in.Host, in.Path)
+		cleanedPath, err := pol.CheckReadFile(in.Host, in.Path)
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "read_file",
@@ -254,7 +264,7 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 			return nil, nil, err
 		}
 
-		maxBytes, err := resolveLimit(in.MaxBytes, deps.Config.Defaults.MaxFileBytes, "max_bytes")
+		maxBytes, err := resolveLimit(in.MaxBytes, cfg.Defaults.MaxFileBytes, "max_bytes")
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "read_file",
@@ -297,9 +307,10 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in WriteFileInput) (*mcp.CallToolResult, *sshpool.WriteFileResult, error) {
 		start := time.Now()
+		_, pol := state.Current()
 		contentBytes := []byte(in.Content)
 
-		cleanedPath, err := deps.Policy.CheckWriteFile(in.Host, in.Path, len(contentBytes))
+		cleanedPath, err := pol.CheckWriteFile(in.Host, in.Path, len(contentBytes))
 		if err != nil {
 			deps.Audit.Log(ctx, audit.Event{
 				Tool:       "write_file",

@@ -20,6 +20,7 @@ const DefaultSessionTimeout = 30 * time.Minute
 type HTTPOptions struct {
 	AuthToken                  string
 	OAuth                      *oauth.Server
+	WebUI                      http.Handler
 	TrustProxyHeaders          bool
 	Stateless                  bool
 	DisableLocalhostProtection bool
@@ -59,6 +60,9 @@ func NewHTTPHandler(server *mcp.Server, opts HTTPOptions) http.Handler {
 	mux.Handle("/mcp", protected)
 	if opts.OAuth != nil {
 		opts.OAuth.RegisterRoutes(mux)
+	}
+	if opts.WebUI != nil {
+		mux.Handle("/", opts.WebUI)
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
