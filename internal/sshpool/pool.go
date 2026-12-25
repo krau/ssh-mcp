@@ -109,9 +109,70 @@ func (p *Pool) Close() error {
 	return firstErr
 }
 
+func (p *Pool) currentConfig() *config.Config {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cfg
+}
+
+func (p *Pool) hostLock(host string) *sync.Mutex {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l, ok := p.hostLocks[host]
+	if !ok {
+		l = &sync.Mutex{}
+		p.hostLocks[host] = l
+	}
+	return l
+}
+
+// Reload swaps the pool's Config atomically, detaching pooled connections for any removed
+// or connection-modified hosts while letting in-flight active sessions drain cleanly.
+func (p *Pool) Reload(newCfg *config.Config) {
+	var toClose []*pooledConn
+
+	p.mu.Lock()
+	oldCfg := p.cfg
+	p.cfg = newCfg
+	for name := range newCfg.Hosts {
+		if _, ok := p.hostLocks[name]; !ok {
+			p.hostLocks[name] = &sync.Mutex{}
+		}
+	}
+	for name, pc := range p.conns {
+		newHost, exists := newCfg.Hosts[name]
+		oldHost := oldCfg.Hosts[name]
+		if !exists || hostConnChanged(oldHost, newHost) {
+			delete(p.conns, name)
+			if pc.active == 0 {
+				toClose = append(toClose, pc)
+			}
+		}
+	}
+	p.mu.Unlock()
+
+	for _, pc := range toClose {
+		_ = pc.close()
+	}
+}
+
+func hostConnChanged(a, b *config.HostConfig) bool {
+	if a == nil || b == nil {
+		return true
+	}
+	return a.Host != b.Host ||
+		a.Port != b.Port ||
+		a.User != b.User ||
+		a.KeyPath != b.KeyPath ||
+		a.KeyPassphraseEnv != b.KeyPassphraseEnv ||
+		a.UseAgent != b.UseAgent ||
+		a.KnownHostsPath != b.KnownHostsPath ||
+		a.InsecureIgnoreHostKey != b.InsecureIgnoreHostKey
+}
+
 func (p *Pool) reapLoop() {
 	defer p.wg.Done()
-	idleTimeout := p.cfg.Defaults.IdleTimeout.Std()
+	idleTimeout := p.currentConfig().Defaults.IdleTimeout.Std()
 	interval := max(min(idleTimeout/2, 30*time.Second), time.Second)
 
 	ticker := time.NewTicker(interval)
@@ -122,7 +183,7 @@ func (p *Pool) reapLoop() {
 		case <-p.stopCh:
 			return
 		case now := <-ticker.C:
-			p.evictIdle(now, idleTimeout)
+			p.evictIdle(now, p.currentConfig().Defaults.IdleTimeout.Std())
 		}
 	}
 }
@@ -147,7 +208,7 @@ func (p *Pool) acquire(ctx context.Context, host string) (*ssh.Client, func(), e
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	hcfg, ok := p.cfg.Host(host)
+	hcfg, ok := p.currentConfig().Host(host)
 	if !ok {
 		return nil, nil, fmt.Errorf("unknown host %q", host)
 	}
@@ -170,9 +231,15 @@ func (p *Pool) acquire(ctx context.Context, host string) (*ssh.Client, func(), e
 	p.mu.Unlock()
 
 	// Slow path: serialize probe or dial per host to avoid thundering herd.
-	hlock := p.hostLocks[host]
+	hlock := p.hostLock(host)
 	hlock.Lock()
 	defer hlock.Unlock()
+
+	// Re-fetch latest host config after acquiring per-host lock in case Reload ran.
+	hcfg, ok = p.currentConfig().Host(host)
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown host %q", host)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -312,7 +379,7 @@ func isClientAlive(ctx context.Context, client *ssh.Client) (bool, error) {
 }
 
 func (p *Pool) dial(ctx context.Context, h *config.HostConfig) (*ssh.Client, error) {
-	connectTimeout := p.cfg.Defaults.ConnectTimeout.Std()
+	connectTimeout := p.currentConfig().Defaults.ConnectTimeout.Std()
 	dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 

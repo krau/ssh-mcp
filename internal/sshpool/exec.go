@@ -95,11 +95,12 @@ func (b *limitedBuffer) Truncated() bool {
 
 // Exec runs a non-interactive command on host with timeout and bounded output capture.
 func (p *Pool) Exec(ctx context.Context, host, command string, timeout time.Duration, maxOutputBytes int) (*ExecResult, error) {
+	cfg := p.currentConfig()
 	if timeout <= 0 {
-		timeout = p.cfg.Defaults.ExecTimeout.Std()
+		timeout = cfg.Defaults.ExecTimeout.Std()
 	}
 	if maxOutputBytes <= 0 {
-		maxOutputBytes = p.cfg.Defaults.MaxOutputBytes
+		maxOutputBytes = cfg.Defaults.MaxOutputBytes
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -281,14 +282,14 @@ func (p *Pool) withDefaultOpTimeout(ctx context.Context) (context.Context, conte
 	if _, hasDeadline := ctx.Deadline(); hasDeadline {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, p.cfg.Defaults.ExecTimeout.Std())
+	return context.WithTimeout(ctx, p.currentConfig().Defaults.ExecTimeout.Std())
 }
 
 // verifyCanonicalAllowed checks that canonicalPath lies within the host's configured
 // allowed_paths (evaluating canonical remote allowed_paths via RealPath when they exist
 // so OS symlinks like /var/run -> /run work while escaping symlinks are rejected).
 func (p *Pool) verifyCanonicalAllowed(sc *sftp.Client, host, canonicalPath string) error {
-	hcfg, ok := p.cfg.Host(host)
+	hcfg, ok := p.currentConfig().Host(host)
 	if !ok {
 		return fmt.Errorf("unknown host %q", host)
 	}
@@ -317,8 +318,9 @@ func pathWithin(target, base string) bool {
 // ReadFile reads a regular remote file via SFTP, verifying canonical path containment
 // (preventing symlink escapes), enforcing timeouts/cancellation, and bounding read bytes.
 func (p *Pool) ReadFile(ctx context.Context, host, remotePath string, maxBytes int) (*ReadFileResult, error) {
-	if maxBytes <= 0 || maxBytes > p.cfg.Defaults.MaxFileBytes {
-		maxBytes = p.cfg.Defaults.MaxFileBytes
+	defaultMax := p.currentConfig().Defaults.MaxFileBytes
+	if maxBytes <= 0 || maxBytes > defaultMax {
+		maxBytes = defaultMax
 	}
 
 	opCtx, cancel := p.withDefaultOpTimeout(ctx)
