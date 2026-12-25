@@ -429,7 +429,7 @@ func (s *Server) handleAuthServerMetadata(w http.ResponseWriter, r *http.Request
 		ScopesSupported:                            []string{DefaultScope},
 		AuthorizationResponseIssParameterSupported: true,
 	}
-	if !s.disableDCR {
+	if !s.IsDCRDisabled() {
 		meta.RegistrationEndpoint = issuer + "/oauth/register"
 	}
 	writeJSON(w, http.StatusOK, meta)
@@ -466,7 +466,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
 		return
 	}
-	if s.disableDCR {
+	if s.IsDCRDisabled() {
 		s.logAudit(r, "oauth_register", "", false, "dynamic client registration disabled")
 		writeOAuthError(w, http.StatusForbidden, "access_denied", "dynamic client registration is disabled")
 		return
