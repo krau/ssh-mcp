@@ -23,6 +23,7 @@ import (
 	"github.com/krau/ssh-mcp/internal/oauth"
 	"github.com/krau/ssh-mcp/internal/policy"
 	"github.com/krau/ssh-mcp/internal/sshpool"
+	"github.com/krau/ssh-mcp/internal/webui"
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=v1.0.0".
@@ -60,6 +61,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	enableWebDefault, err := parseEnvBool("SSH_MCP_WEB")
+	if err != nil {
+		return err
+	}
 
 	var (
 		configPath                 = flag.String("config", envOrDefault("SSH_MCP_CONFIG", "hosts.yaml"), "Path to hosts YAML config file")
@@ -78,6 +83,8 @@ func run() error {
 		oauthClientSecret          = flag.String("oauth-client-secret", os.Getenv("SSH_MCP_OAUTH_CLIENT_SECRET"), "Optional pre-registered OAuth client_secret")
 		oauthRedirectURIs          = flag.String("oauth-redirect-uris", os.Getenv("SSH_MCP_OAUTH_REDIRECT_URIS"), "Comma-separated allowed redirect URIs for static OAuth client (required with --oauth-client-id)")
 		auditLogPath               = flag.String("audit-log", os.Getenv("SSH_MCP_AUDIT_LOG"), "Path to JSON audit log file (defaults to stderr)")
+		enableWeb                  = flag.Bool("web", enableWebDefault, "Enable embedded Web management console on / (API on /api/*)")
+		webPassword                = flag.String("web-password", os.Getenv("SSH_MCP_WEB_PASSWORD"), "Admin password for Web console (defaults to oauth-password or auth-token)")
 		stateless                  = flag.Bool("stateless", statelessDefault, "Run Streamable HTTP in stateless mode")
 		disableLocalhostProtection = flag.Bool("disable-localhost-protection", disableLocalhostDefault, "Allow non-localhost Host headers on loopback (needed behind reverse proxies like cloudflared)")
 		showVersion                = flag.Bool("version", false, "Print version and exit")
@@ -108,9 +115,9 @@ func run() error {
 	pool := sshpool.New(cfg)
 	defer func() { _ = pool.Close() }()
 
+	state := mcpserver.NewRuntimeState(cfg, engine)
 	server := mcpserver.New(mcpserver.Dependencies{
-		Config:  cfg,
-		Policy:  engine,
+		State:   state,
 		Runner:  pool,
 		Audit:   auditLogger,
 		Version: version,
@@ -170,9 +177,55 @@ func run() error {
 			}
 		}
 
+		var webHandler http.Handler
+		if *enableWeb {
+			adminPass := *webPassword
+			if adminPass == "" {
+				adminPass = *oauthPassword
+			}
+			if adminPass == "" {
+				adminPass = token
+			}
+			webHandler, err = webui.New(webui.Config{
+				ConfigPath:        *configPath,
+				AuditLogPath:      *auditLogPath,
+				AdminPassword:     adminPass,
+				SigningSecret:     *oauthSigningSecret,
+				TrustProxyHeaders: *trustProxyHeaders,
+				Version:           version,
+				StartedAt:         time.Now(),
+				GetConfig:         state.Config,
+				SaveAndReload: func(nextCfg *config.Config) error {
+					_, validated, err := config.MarshalAndValidate(nextCfg)
+					if err != nil {
+						return err
+					}
+					nextEngine, err := policy.NewEngine(validated)
+					if err != nil {
+						return err
+					}
+					savedCfg, err := config.Save(*configPath, nextCfg)
+					if err != nil {
+						return err
+					}
+					pool.Reload(savedCfg)
+					state.Swap(savedCfg, nextEngine)
+					return nil
+				},
+				HostStatus:  pool.HostStatus,
+				ScanHostKey: sshpool.ScanHostKey,
+				OAuth:       oauthSrv,
+				Audit:       auditLogger,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
 		handler := mcpserver.NewHTTPHandler(server, mcpserver.HTTPOptions{
 			AuthToken:                  token,
 			OAuth:                      oauthSrv,
+			WebUI:                      webHandler,
 			TrustProxyHeaders:          *trustProxyHeaders,
 			Stateless:                  *stateless,
 			DisableLocalhostProtection: *disableLocalhostProtection,
@@ -205,7 +258,7 @@ func run() error {
 			case token != "":
 				authState = "bearer-token"
 			}
-			fmt.Fprintf(os.Stderr, "ssh-mcp %s listening on http://%s/mcp (auth=%s, hosts=%d)\n", version, *listenAddr, authState, len(cfg.Hosts))
+			fmt.Fprintf(os.Stderr, "ssh-mcp %s listening on http://%s/mcp (auth=%s, web=%t, hosts=%d)\n", version, *listenAddr, authState, webHandler != nil, len(cfg.Hosts))
 			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
