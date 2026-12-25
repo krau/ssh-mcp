@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ssh-mcp</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <!-- Login View -->
+  <div id="login-view" class="login-shell hidden">
+    <div class="login-panel">
+      <div class="login-head">
+        <div class="mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M2.5 4.5L6.5 8L2.5 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M8.5 11.5H13.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="login-brand">
+          <h1>ssh-mcp</h1>
+          <span id="login-version" class="meta-mono"></span>
+        </div>
+      </div>
+      <p class="login-desc">输入管理员口令登录多机 SSH MCP 控制面。</p>
+      <div id="login-error" class="notice error hidden" role="alert"></div>
+      <form id="login-form" class="stack-md">
+        <div class="field">
+          <label for="login-password">管理员口令</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="SSH_MCP_WEB_PASSWORD / SSH_MCP_AUTH_TOKEN" required>
+        </div>
+        <button id="login-submit" type="submit" class="btn primary full">登录</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- App Shell -->
+  <div id="app-view" class="workspace hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="mark" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+            <path d="M2.5 4.5L6.5 8L2.5 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M8.5 11.5H13.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <span class="brand-title">ssh-mcp</span>
+        <span id="app-version" class="version-tag"></span>
+      </div>
+
+      <nav class="side-nav" role="tablist" aria-label="主导航">
+        <button class="nav-item active" data-tab="hosts" role="tab" aria-selected="true">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="12" height="4.5" rx="1" stroke="currentColor" stroke-width="1.3"/><rect x="2" y="9" width="12" height="4.5" rx="1" stroke="currentColor" stroke-width="1.3"/><circle cx="4.5" cy="4.75" r=".75" fill="currentColor"/><circle cx="4.5" cy="11.25" r=".75" fill="currentColor"/></svg>
+          <span>主机</span>
+          <span id="nav-hosts-count" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-tab="oauth" role="tab" aria-selected="false">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none"><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><rect x="3" y="7" width="10" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/></svg>
+          <span>OAuth 连接器</span>
+          <span id="nav-oauth-count" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-tab="audit" role="tab" aria-selected="false">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none"><path d="M3 4h10M3 8h10M3 12h6.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <span>审计日志</span>
+        </button>
+        <button class="nav-item" data-tab="system" role="tab" aria-selected="false">
+          <svg class="nav-ico" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.3"/><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          <span>系统与密钥</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="daemon-meta">
+          <div class="daemon-row">
+            <span class="daemon-label">运行</span>
+            <span id="meta-uptime" class="meta-mono">-</span>
+          </div>
+          <div class="daemon-row">
+            <span class="daemon-label">OAuth</span>
+            <span id="meta-oauth" class="meta-mono">-</span>
+          </div>
+          <div class="daemon-row">
+            <span class="daemon-label">审计</span>
+            <span id="meta-audit" class="meta-mono">-</span>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button id="btn-theme" class="btn ghost small flex-1" type="button">深色</button>
+          <button id="btn-logout" class="btn ghost small flex-1" type="button">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <!-- Tab: Hosts -->
+      <section id="tab-hosts" class="pane-section">
+        <header class="pane-header">
+          <div>
+            <h1 class="pane-title">主机</h1>
+            <p id="hosts-summary" class="pane-sub">正在加载配置…</p>
+          </div>
+          <div class="toolbar">
+            <button id="btn-copy-default-pk" class="btn ghost hidden" type="button">
+              <svg class="btn-ico ico-copy" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="8" height="8.5" rx="1.2" stroke="currentColor" stroke-width="1.3"/><path d="M11 5V3.5A1.2 1.2 0 0 0 9.8 2.3H3.5A1.2 1.2 0 0 0 2.3 3.5V10A1.2 1.2 0 0 0 3.5 11.2H5" stroke="currentColor" stroke-width="1.3"/></svg>
+              <svg class="btn-ico ico-check hidden" viewBox="0 0 16 16" fill="none"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="btn-label">复制公钥</span>
+            </button>
+            <button id="btn-probe-all" class="btn secondary" type="button">探测全部</button>
+            <button id="btn-add-host" class="btn primary" type="button">添加主机</button>
+          </div>
+        </header>
+
+        <div class="sheet">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>主机</th>
+                  <th>连接目标</th>
+                  <th>策略与路径</th>
+                  <th>实时状态</th>
+                  <th class="col-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="hosts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: OAuth -->
+      <section id="tab-oauth" class="pane-section hidden">
+        <header class="pane-header">
+          <div>
+            <h1 class="pane-title">OAuth 连接器</h1>
+            <p id="oauth-meta-desc" class="pane-sub"></p>
+          </div>
+          <div class="toolbar">
+            <button id="btn-toggle-dcr" class="btn secondary hidden" type="button"></button>
+            <button id="btn-refresh-oauth" class="btn ghost" type="button">刷新</button>
+          </div>
+        </header>
+
+        <div id="oauth-disabled-msg" class="sheet empty-box hidden">
+          当前未启用内置 OAuth。启动时附加 <code>--oauth</code> 即可支持 Gemini / Claude 等连接器接入。
+        </div>
+
+        <div id="oauth-content" class="stack-lg hidden">
+          <div class="sheet">
+            <div class="sheet-head">
+              <h2>已注册客户端</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>客户端</th>
+                    <th>注册来源</th>
+                    <th>认证方式</th>
+                    <th>回调 URI</th>
+                    <th class="col-num">会话</th>
+                    <th>最近活跃</th>
+                    <th class="col-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="oauth-clients-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="sheet">
+            <div class="sheet-head">
+              <h2>Refresh Token 会话链</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Family ID</th>
+                    <th>Client ID</th>
+                    <th class="col-num">轮换代数</th>
+                    <th>状态</th>
+                    <th>过期时间</th>
+                    <th class="col-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="oauth-families-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Audit -->
+      <section id="tab-audit" class="pane-section hidden">
+        <header class="pane-header">
+          <div>
+            <h1 class="pane-title">审计日志</h1>
+            <p id="audit-path-desc" class="pane-sub"></p>
+          </div>
+          <div class="toolbar">
+            <button id="btn-refresh-audit" class="btn secondary" type="button">刷新</button>
+          </div>
+        </header>
+
+        <div id="audit-disabled-msg" class="sheet empty-box hidden">
+          当前审计日志输出至 stderr，未落盘到文件。启动时指定 <code>--audit-log /path/to/audit.jsonl</code> 后即可在此检索。
+        </div>
+
+        <div id="audit-content" class="sheet hidden">
+          <div class="filter-strip">
+            <input id="audit-filter-q" type="search" placeholder="搜索命令、路径、错误、IP 或 Client ID">
+            <select id="audit-filter-host" aria-label="按主机筛选">
+              <option value="">全部主机</option>
+            </select>
+            <select id="audit-filter-tool" aria-label="按工具筛选">
+              <option value="">全部操作</option>
+              <option value="list_hosts">list_hosts</option>
+              <option value="host_status">host_status</option>
+              <option value="exec_command">exec_command</option>
+              <option value="read_file">read_file</option>
+              <option value="write_file">write_file</option>
+              <option value="oauth_authorize">oauth_authorize</option>
+              <option value="oauth_token">oauth_token</option>
+              <option value="oauth_refresh">oauth_refresh</option>
+              <option value="oauth_register">oauth_register</option>
+              <option value="http_auth">http_auth</option>
+              <option value="web_login">web_login</option>
+              <option value="web_host_upsert">web_host_upsert</option>
+              <option value="web_host_delete">web_host_delete</option>
+            </select>
+            <select id="audit-filter-allowed" aria-label="按结果筛选">
+              <option value="">全部结果</option>
+              <option value="true">仅允许</option>
+              <option value="false">仅拒绝</option>
+            </select>
+            <button id="btn-apply-audit" class="btn primary small" type="button">筛选</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>结果</th>
+                  <th>操作</th>
+                  <th>主机</th>
+                  <th>明细</th>
+                  <th class="col-num">耗时</th>
+                  <th>调用方</th>
+                </tr>
+              </thead>
+              <tbody id="audit-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: System & Keys -->
+      <section id="tab-system" class="pane-section hidden">
+        <header class="pane-header">
+          <div>
+            <h1 class="pane-title">系统与密钥</h1>
+            <p class="pane-sub">运行参数、全局策略默认值与本机 SSH 公钥。</p>
+          </div>
+        </header>
+
+        <div class="stack-lg">
+          <div id="pubkey-section" class="sheet hidden">
+            <div class="sheet-head">
+              <h2>SSH 公钥</h2>
+              <span class="sheet-hint">追加到目标主机 <code>~/.ssh/authorized_keys</code> 即可纳管。</span>
+            </div>
+            <div id="pubkey-list" class="pubkey-rows"></div>
+          </div>
+
+          <div class="sheet">
+            <div class="sheet-head">
+              <h2>运行参数与全局默认配置</h2>
+            </div>
+            <dl id="system-kv" class="kv-list"></dl>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Drawer for Add/Edit Host -->
+  <div id="host-drawer-backdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="host-modal-title">
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <h2 id="host-modal-title">添加主机</h2>
+        <button id="btn-close-modal" class="btn ghost small" type="button">关闭</button>
+      </div>
+      <div class="drawer-body">
+        <div id="host-form-error" class="notice error hidden" role="alert"></div>
+        <form id="host-form" class="form-stack">
+          <input id="hf-original-name" type="hidden">
+
+          <div class="form-row-2">
+            <div class="field">
+              <label for="hf-name">主机别名</label>
+              <input id="hf-name" type="text" placeholder="prod-web-1" required>
+            </div>
+            <div class="field">
+              <label for="hf-mode">权限模式</label>
+              <select id="hf-mode">
+                <option value="readonly">readonly（只读）</option>
+                <option value="allowlist">allowlist（白名单）</option>
+                <option value="full">full（全权 + 兜底拦截）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row-3">
+            <div class="field span-2">
+              <label for="hf-host">主机地址</label>
+              <input id="hf-host" type="text" placeholder="192.168.1.10" required>
+            </div>
+            <div class="field">
+              <label for="hf-port">端口</label>
+              <input id="hf-port" type="number" min="1" max="65535" value="22">
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field">
+              <label for="hf-user">SSH 用户</label>
+              <input id="hf-user" type="text" value="root" required>
+            </div>
+            <div class="field">
+              <label for="hf-tags">标签（逗号分隔）</label>
+              <input id="hf-tags" type="text" placeholder="oracle, prod">
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="hf-description">备注</label>
+            <input id="hf-description" type="text" placeholder="可选说明">
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="field">
+            <label for="hf-key-path">私钥路径</label>
+            <input id="hf-key-path" type="text" placeholder="/opt/sshmcp/id_ed25519">
+          </div>
+
+          <div class="field">
+            <label for="hf-known-hosts">known_hosts 路径</label>
+            <div class="inline-action">
+              <input id="hf-known-hosts" type="text" placeholder="/opt/sshmcp/known_hosts">
+              <button id="btn-keyscan" type="button" class="btn secondary">扫描指纹</button>
+            </div>
+            <div id="keyscan-result" class="field-hint"></div>
+          </div>
+
+          <div class="check-group">
+            <label class="check-item"><input id="hf-use-agent" type="checkbox"> 启用 ssh-agent</label>
+            <label class="check-item"><input id="hf-insecure-hostkey" type="checkbox"> 跳过 known_hosts 校验</label>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="field">
+            <label for="hf-allowed-paths">SFTP 允许路径（每行一个绝对路径）</label>
+            <textarea id="hf-allowed-paths" rows="2" placeholder="/"></textarea>
+          </div>
+
+          <div class="field" id="hf-allowlist-wrap">
+            <label for="hf-allowlist">Allowlist 命令正则（每行一条）</label>
+            <textarea id="hf-allowlist" rows="2" placeholder="^systemctl status [a-zA-Z0-9._@-]+$"></textarea>
+          </div>
+
+          <div class="field">
+            <label for="hf-denylist">附加 Denylist 正则（可选，每行一条）</label>
+            <textarea id="hf-denylist" rows="2"></textarea>
+          </div>
+        </form>
+      </div>
+      <div class="drawer-footer">
+        <button id="btn-cancel-modal" type="button" class="btn ghost">取消</button>
+        <button id="btn-save-host" type="submit" form="host-form" class="btn primary">保存并热重载</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="confirm-backdrop" class="dialog-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="dialog-card">
+      <h2 id="confirm-title">确认操作</h2>
+      <p id="confirm-message" class="dialog-msg"></p>
+      <div class="dialog-actions">
+        <button id="confirm-cancel" type="button" class="btn ghost">取消</button>
+        <button id="confirm-ok" type="button" class="btn danger-solid">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
