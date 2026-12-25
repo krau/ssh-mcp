@@ -128,5 +128,7 @@ Authorization: Bearer <SSH_MCP_AUTH_TOKEN>
 | `--oauth-client-secret` | `SSH_MCP_OAUTH_CLIENT_SECRET` | 空 | 可选预注册 OAuth Client Secret |
 | `--oauth-redirect-uris` | `SSH_MCP_OAUTH_REDIRECT_URIS` | 空 | 预注册客户端允许的回调 URI（逗号分隔，配了 `--oauth-client-id` 时必填） |
 | `--audit-log` | `SSH_MCP_AUDIT_LOG` | 空（输出到 `stderr`） | JSON 审计日志文件路径 |
+| `--web` | `SSH_MCP_WEB` | `false` | 启用内嵌 Web 管理控制台（挂载在 `/`，API 在 `/api/*`） |
+| `--web-password` | `SSH_MCP_WEB_PASSWORD` | 回退 `oauth-password`/`auth-token` | Web 控制台管理员登录口令 |
 | `--stateless` | `SSH_MCP_STATELESS` | `false` | Streamable HTTP 无状态模式 |
 | `--disable-localhost-protection` | `SSH_MCP_DISABLE_LOCALHOST_PROTECTION` | `false` | 允许回环监听接收反向代理的外部 `Host` 头 |
