@@ -121,6 +121,7 @@ Authorization: Bearer <SSH_MCP_AUTH_TOKEN>
 | `--oauth-password` | `SSH_MCP_OAUTH_PASSWORD` | 回退 `auth-token` | OAuth 授权确认页管理员口令 |
 | `--oauth-signing-secret` | `SSH_MCP_OAUTH_SIGNING_SECRET` | 从口令 scrypt 派生 | 可选独立 OAuth 令牌签名密钥 |
 | `--oauth-state-file` | `SSH_MCP_OAUTH_STATE_FILE` | 空（仅内存） | 可选 `0600` 状态文件，持久化动态客户端与 Refresh Token 轮换状态 |
+| `--oauth-refresh-leeway` | `SSH_MCP_OAUTH_REFRESH_LEEWAY` | `3m` | Refresh Token 轮换宽限期，允许紧邻上一代令牌在窗口内幂等重放（设为 `0s` 关闭） |
 | `--oauth-disable-dcr` | `SSH_MCP_OAUTH_DISABLE_DCR` | `false` | 禁用公开的动态客户端注册（`/oauth/register`） |
 | `--public-url` | `SSH_MCP_PUBLIC_URL` | 按请求 `Host` 推导 | OAuth 元数据对外展示的公网基址（生产反代下强烈建议配置） |
 | `--trust-proxy-headers` | `SSH_MCP_TRUST_PROXY_HEADERS` | `false` | 信任反代传入的 `X-Forwarded-*` / `CF-*` 头（未配 `--public-url` 时用于反代） |
