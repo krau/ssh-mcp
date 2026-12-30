@@ -26,16 +26,17 @@ import (
 )
 
 const (
-	DefaultScope           = "mcp:tools"
-	defaultAccessTokenTTL  = time.Hour
-	defaultRefreshTokenTTL = 30 * 24 * time.Hour
-	authCodeTTL            = 2 * time.Minute
-	maxDynamicClients      = 512
-	maxPendingCodes        = 1024
-	maxRefreshFamilies     = 4096
-	csrfCookieName         = "ssh_mcp_oauth_csrf"
-	accessTokenPrefix      = "sshmcp_at."
-	refreshTokenPrefix     = "sshmcp_rt."
+	DefaultScope                 = "mcp:tools"
+	DefaultRefreshRotationLeeway = 3 * time.Minute
+	defaultAccessTokenTTL        = time.Hour
+	defaultRefreshTokenTTL       = 30 * 24 * time.Hour
+	authCodeTTL                  = 2 * time.Minute
+	maxDynamicClients            = 512
+	maxPendingCodes              = 1024
+	maxRefreshFamilies           = 4096
+	csrfCookieName               = "ssh_mcp_oauth_csrf"
+	accessTokenPrefix            = "sshmcp_at."
+	refreshTokenPrefix           = "sshmcp_rt."
 
 	staticConfidentialAuthMethod = "client_secret_any"
 )
@@ -80,7 +81,13 @@ type Config struct {
 
 	AccessTokenTTL  time.Duration
 	RefreshTokenTTL time.Duration
-	Audit           *audit.Logger
+	// RefreshRotationLeeway permits idempotent replay of the immediately previous
+	// refresh token generation (Gen == current-1) within this window after rotation
+	// without revoking the family. Prevents distributed cloud clients (e.g. Gemini)
+	// from losing sessions due to multi-node retries or replication lag. Zero
+	// enforces strict single-use rotation; negative values are rejected.
+	RefreshRotationLeeway time.Duration
+	Audit                 *audit.Logger
 }
 
 type registeredClient struct {
@@ -127,9 +134,11 @@ type Server struct {
 	stateFile         string
 	passwordHash      [32]byte
 	signingKey        [32]byte
-	accessTokenTTL    time.Duration
-	refreshTokenTTL   time.Duration
-	audit             *audit.Logger
+	accessTokenTTL        time.Duration
+	refreshTokenTTL       time.Duration
+	refreshRotationLeeway time.Duration
+	audit                 *audit.Logger
+	now                   func() time.Time
 
 	registerLimiter  *IPRateLimiter
 	authorizeLimiter *IPRateLimiter
@@ -169,6 +178,9 @@ func New(cfg Config) (*Server, error) {
 	if refreshTTL <= 0 {
 		refreshTTL = defaultRefreshTokenTTL
 	}
+	if cfg.RefreshRotationLeeway < 0 {
+		return nil, fmt.Errorf("invalid oauth refresh_rotation_leeway %v (must be >= 0)", cfg.RefreshRotationLeeway)
+	}
 
 	var signingKey [32]byte
 	if strings.TrimSpace(cfg.SigningSecret) != "" {
@@ -188,9 +200,11 @@ func New(cfg Config) (*Server, error) {
 		stateFile:         stateFile,
 		passwordHash:      sha256.Sum256([]byte(cfg.AdminPassword)),
 		signingKey:        signingKey,
-		accessTokenTTL:    accessTTL,
-		refreshTokenTTL:   refreshTTL,
-		audit:             cfg.Audit,
+		accessTokenTTL:        accessTTL,
+		refreshTokenTTL:       refreshTTL,
+		refreshRotationLeeway: cfg.RefreshRotationLeeway,
+		audit:                 cfg.Audit,
+		now:                   time.Now,
 		registerLimiter:   NewIPRateLimiter(10, 10.0/60.0),
 		authorizeLimiter:  NewIPRateLimiter(10, 10.0/60.0),
 		tokenLimiter:      NewIPRateLimiter(30, 30.0/60.0),
@@ -893,7 +907,7 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 	delete(s.codes, code)
 	s.mu.Unlock()
 
-	if !exists || time.Now().After(rec.ExpiresAt) {
+	if !exists || s.now().After(rec.ExpiresAt) {
 		s.logAudit(r, "oauth_token", client.ClientID, false, "invalid or expired authorization code")
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired authorization code")
 		return
@@ -936,7 +950,7 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 		return
 	}
 
-	now := time.Now()
+	now := s.now()
 	s.mu.Lock()
 	s.pruneExpiredFamiliesLocked(now)
 	if len(s.refreshFamilies) >= maxRefreshFamilies {
@@ -989,7 +1003,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	now := time.Now()
+	now := s.now()
 	s.mu.Lock()
 	client, ok := s.clients[creds.ClientID]
 	if ok {
@@ -1028,6 +1042,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 	}
 
 	rf, hasFamily := s.refreshFamilies[familyID]
+	graceReplay := false
 	if hasFamily {
 		if rf.Revoked || rf.ClientID != creds.ClientID || now.After(rf.ExpiresAt) {
 			s.mu.Unlock()
@@ -1036,17 +1051,31 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if payload.Gen != rf.Generation {
-			// Reuse of a previously rotated refresh token detected: revoke the entire family.
-			rf.Revoked = true
-			_ = s.saveStateLocked()
-			s.mu.Unlock()
-			s.logAudit(r, "oauth_refresh", creds.ClientID, false, "refresh_token reuse detected; family revoked")
-			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token reuse detected; session revoked")
-			return
+			inGraceWindow := s.refreshRotationLeeway > 0 &&
+				payload.Gen == rf.Generation-1 &&
+				!rf.RotatedAt.IsZero() &&
+				!now.After(rf.RotatedAt.Add(s.refreshRotationLeeway))
+			if inGraceWindow {
+				// Idempotent replay of the immediately previous generation within leeway:
+				// return the current generation without advancing rf.Generation or extending
+				// rf.RotatedAt so multi-node clients converge onto the same generation.
+				nextGen = rf.Generation
+				graceReplay = true
+			} else {
+				// Reuse of a previously rotated refresh token detected: revoke the entire family.
+				rf.Revoked = true
+				_ = s.saveStateLocked()
+				s.mu.Unlock()
+				s.logAudit(r, "oauth_refresh", creds.ClientID, false, "refresh_token reuse detected; family revoked")
+				writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token reuse detected; session revoked")
+				return
+			}
+		} else {
+			rf.Generation++
+			rf.RotatedAt = now
+			rf.ExpiresAt = now.Add(s.refreshTokenTTL)
+			nextGen = rf.Generation
 		}
-		rf.Generation++
-		rf.ExpiresAt = now.Add(s.refreshTokenTTL)
-		nextGen = rf.Generation
 	} else {
 		// Unknown family: reject strictly when state persistence is active or client is still in memory.
 		if s.stateFile != "" || ok {
@@ -1069,6 +1098,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 			Scope:      payload.Scope,
 			Resource:   payload.Resource,
 			Generation: nextGen,
+			RotatedAt:  now,
 			ExpiresAt:  now.Add(s.refreshTokenTTL),
 		}
 	}
@@ -1076,7 +1106,9 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request,
 	if ok {
 		client.LastUsedAt = now
 	}
-	_ = s.saveStateLocked()
+	if !graceReplay {
+		_ = s.saveStateLocked()
+	}
 	s.mu.Unlock()
 
 	resp, err := s.issueTokenPair(payload.ClientID, payload.Public, payload.Scope, payload.Resource, familyID, nextGen)
@@ -1105,7 +1137,7 @@ func (s *Server) evictOldestFamilyLocked() {
 }
 
 func (s *Server) issueTokenPair(clientID string, isPublic bool, scope, resource, familyID string, gen int) (*tokenResponse, error) {
-	now := time.Now()
+	now := s.now()
 	at, err := s.signToken(tokenPayload{
 		Type:     "at",
 		Subject:  "owner",
@@ -1182,7 +1214,7 @@ func (s *Server) parseSignedToken(body, expectedType string) (*tokenPayload, err
 	if payload.Type != expectedType {
 		return nil, errors.New("unexpected token type")
 	}
-	if time.Now().Unix() >= payload.Expires {
+	if s.now().Unix() >= payload.Expires {
 		return nil, errors.New("token expired")
 	}
 	return &payload, nil

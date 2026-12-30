@@ -65,6 +65,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	oauthRefreshLeewayDefault, err := parseEnvDuration("SSH_MCP_OAUTH_REFRESH_LEEWAY", oauth.DefaultRefreshRotationLeeway)
+	if err != nil {
+		return err
+	}
 
 	var (
 		configPath                 = flag.String("config", envOrDefault("SSH_MCP_CONFIG", "hosts.yaml"), "Path to hosts YAML config file")
@@ -78,6 +82,7 @@ func run() error {
 		oauthPassword              = flag.String("oauth-password", os.Getenv("SSH_MCP_OAUTH_PASSWORD"), "Admin password for OAuth consent page (defaults to auth-token when unset)")
 		oauthSigningSecret         = flag.String("oauth-signing-secret", os.Getenv("SSH_MCP_OAUTH_SIGNING_SECRET"), "Optional independent secret for OAuth token signing (derived via scrypt from oauth-password when unset)")
 		oauthStateFile             = flag.String("oauth-state-file", os.Getenv("SSH_MCP_OAUTH_STATE_FILE"), "Optional 0600 JSON file to persist OAuth clients and refresh token families across restarts")
+		oauthRefreshLeeway         = flag.Duration("oauth-refresh-leeway", oauthRefreshLeewayDefault, "Grace window allowing idempotent replay of the immediately previous refresh token after rotation (0 disables)")
 		oauthDisableDCR            = flag.Bool("oauth-disable-dcr", disableDCRDefault, "Disable public RFC 7591 Dynamic Client Registration (/oauth/register)")
 		oauthClientID              = flag.String("oauth-client-id", os.Getenv("SSH_MCP_OAUTH_CLIENT_ID"), "Optional pre-registered OAuth client_id")
 		oauthClientSecret          = flag.String("oauth-client-secret", os.Getenv("SSH_MCP_OAUTH_CLIENT_SECRET"), "Optional pre-registered OAuth client_secret")
@@ -152,16 +157,17 @@ func run() error {
 				redirects = strings.Split(*oauthRedirectURIs, ",")
 			}
 			oauthSrv, err = oauth.New(oauth.Config{
-				PublicURL:          *publicURL,
-				TrustProxyHeaders:  *trustProxyHeaders,
-				AdminPassword:      adminPass,
-				SigningSecret:      *oauthSigningSecret,
-				StateFile:          *oauthStateFile,
-				DisableDCR:         *oauthDisableDCR,
-				StaticClientID:     *oauthClientID,
-				StaticClientSecret: *oauthClientSecret,
-				StaticRedirectURIs: redirects,
-				Audit:              auditLogger,
+				PublicURL:             *publicURL,
+				TrustProxyHeaders:     *trustProxyHeaders,
+				AdminPassword:         adminPass,
+				SigningSecret:         *oauthSigningSecret,
+				StateFile:             *oauthStateFile,
+				DisableDCR:            *oauthDisableDCR,
+				RefreshRotationLeeway: *oauthRefreshLeeway,
+				StaticClientID:        *oauthClientID,
+				StaticClientSecret:    *oauthClientSecret,
+				StaticRedirectURIs:    redirects,
+				Audit:                 auditLogger,
 			})
 			if err != nil {
 				return err
@@ -317,4 +323,16 @@ func parseEnvBool(key string) (bool, error) {
 		return false, fmt.Errorf("invalid boolean value %q for %s (expected true/false/1/0)", v, key)
 	}
 	return b, nil
+}
+
+func parseEnvDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration value %q for %s (expected Go duration like 3m or 0s)", v, key)
+	}
+	return d, nil
 }

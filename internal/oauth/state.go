@@ -18,6 +18,7 @@ type refreshFamily struct {
 	Scope      string    `json:"scope,omitempty"`
 	Resource   string    `json:"resource,omitempty"`
 	Generation int       `json:"generation"`
+	RotatedAt  time.Time `json:"rotated_at,omitzero"`
 	Revoked    bool      `json:"revoked,omitempty"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
@@ -89,7 +90,7 @@ func (s *Server) loadState() error {
 		return fmt.Errorf("decode oauth state file %q: %w", s.stateFile, err)
 	}
 
-	now := time.Now()
+	now := s.now()
 	for _, pc := range st.Clients {
 		if pc.ClientID == "" || pc.ClientID == s.staticClientID {
 			continue
@@ -129,7 +130,7 @@ func (s *Server) saveStateLocked() error {
 	if s.stateFile == "" {
 		return nil
 	}
-	now := time.Now()
+	now := s.now()
 	s.pruneExpiredFamiliesLocked(now)
 
 	st := persistedState{

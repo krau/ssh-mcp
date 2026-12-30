@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makePKCE(verifier string) string {
@@ -621,5 +622,238 @@ func TestOAuthRateLimiting(t *testing.T) {
 	}
 	if !got429 {
 		t.Fatal("expected /oauth/register rate limiter to trigger 429 after burst")
+	}
+}
+
+func TestOAuthRefreshRotationLeeway(t *testing.T) {
+	if _, err := New(Config{AdminPassword: "pw", RefreshRotationLeeway: -time.Second}); err == nil {
+		t.Fatal("expected negative RefreshRotationLeeway to be rejected")
+	}
+
+	statePath := filepath.Join(t.TempDir(), "oauth-state.json")
+	pubURL := "https://mcp.example.com"
+	redirectURI := "https://gemini.google.com/oauth/callback"
+	now := time.Now().Truncate(time.Second)
+
+	newServer := func() (*Server, *httptest.Server) {
+		srv, err := New(Config{
+			PublicURL:             pubURL,
+			AdminPassword:         "leeway-pass",
+			StateFile:             statePath,
+			RefreshRotationLeeway: 3 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		srv.now = func() time.Time { return now }
+		mux := http.NewServeMux()
+		srv.RegisterRoutes(mux)
+		return srv, httptest.NewServer(mux)
+	}
+
+	srv1, ts1 := newServer()
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	// Register and authorize a client to obtain rt1 (gen 1).
+	regResp, err := client.Post(ts1.URL+"/oauth/register", "application/json", strings.NewReader(
+		`{"client_name":"Gemini","redirect_uris":["`+redirectURI+`"],"token_endpoint_auth_method":"none"}`,
+	))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	var reg registerResponse
+	_ = json.NewDecoder(regResp.Body).Decode(&reg)
+	regResp.Body.Close()
+
+	verifier := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {makePKCE(verifier)},
+		"code_challenge_method": {"S256"},
+	}
+	getResp, _ := client.Get(ts1.URL + "/oauth/authorize?" + q.Encode())
+	body, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	csrf := string(csrfInputRe.FindSubmatch(body)[1])
+
+	form := url.Values{}
+	maps.Copy(form, q)
+	form.Set("csrf_token", csrf)
+	form.Set("decision", "approve")
+	form.Set("password", "leeway-pass")
+	postReq, _ := http.NewRequest(http.MethodPost, ts1.URL+"/oauth/authorize", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range getResp.Cookies() {
+		postReq.AddCookie(c)
+	}
+	postResp, _ := client.Do(postReq)
+	loc, _ := url.Parse(postResp.Header.Get("Location"))
+	postResp.Body.Close()
+
+	tokResp, _ := client.PostForm(ts1.URL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {reg.ClientID},
+		"code":          {loc.Query().Get("code")},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+	})
+	var tok1 tokenResponse
+	_ = json.NewDecoder(tokResp.Body).Decode(&tok1)
+	tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("initial token exchange failed: %d", tokResp.StatusCode)
+	}
+
+	doRefresh := func(baseURL, rt string) (int, tokenResponse) {
+		resp, err := client.PostForm(baseURL+"/oauth/token", url.Values{
+			"grant_type":    {"refresh_token"},
+			"client_id":     {reg.ClientID},
+			"refresh_token": {rt},
+		})
+		if err != nil {
+			t.Fatalf("refresh POST: %v", err)
+		}
+		defer resp.Body.Close()
+		var out tokenResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// Normal rotation: rt1 (gen 1) -> rt2 (gen 2) at t0.
+	status, tok2 := doRefresh(ts1.URL, tok1.RefreshToken)
+	if status != http.StatusOK || tok2.RefreshToken == "" {
+		t.Fatalf("expected 200 for rt1->rt2, got %d", status)
+	}
+
+	// 70s later (within 3m leeway): another node replays rt1 (gen 1).
+	// Must succeed idempotently without advancing generation or extending rotated_at.
+	now = now.Add(70 * time.Second)
+	status, tok2b := doRefresh(ts1.URL, tok1.RefreshToken)
+	if status != http.StatusOK || tok2b.AccessToken == "" || tok2b.RefreshToken == "" {
+		t.Fatalf("expected 200 for grace replay of rt1 at +70s, got %d", status)
+	}
+	payload2b, err := srv1.parseSignedToken(strings.TrimPrefix(tok2b.RefreshToken, refreshTokenPrefix), "rt")
+	if err != nil || payload2b.Gen != 2 {
+		t.Fatalf("expected grace replay to converge on gen 2, err=%v payload=%+v", err, payload2b)
+	}
+	ts1.Close()
+
+	// Restart from persisted state file: rotated_at must survive restart.
+	_, ts2 := newServer()
+	defer ts2.Close()
+
+	// At +2m50s (still within 3m from original rotation): replay rt1 still succeeds.
+	now = now.Add(100 * time.Second)
+	status, _ = doRefresh(ts2.URL, tok1.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 for persisted grace replay at +2m50s, got %d", status)
+	}
+
+	// At +3m01s (past original 3m deadline; grace replay must NOT extend deadline):
+	// replaying rt1 must fail and revoke the family.
+	now = now.Add(11 * time.Second)
+	status, _ = doRefresh(ts2.URL, tok1.RefreshToken)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 after leeway expired at +3m01s, got %d", status)
+	}
+	status, _ = doRefresh(ts2.URL, tok2.RefreshToken)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for rt2 after family revocation, got %d", status)
+	}
+}
+
+func TestOAuthRefreshRotationLeewayConvergenceAndOlderGenRejection(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	srv, err := New(Config{
+		PublicURL:             "https://mcp.example.com",
+		AdminPassword:         "pw",
+		RefreshRotationLeeway: 3 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.now = func() time.Time { return now }
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Seed a public client and gen-1 refresh family directly.
+	srv.mu.Lock()
+	srv.clients["cid-1"] = &registeredClient{
+		ClientID:                "cid-1",
+		TokenEndpointAuthMethod: "none",
+		Authorized:              true,
+		CreatedAt:               now,
+	}
+	srv.refreshFamilies["fam-1"] = &refreshFamily{
+		FamilyID:   "fam-1",
+		ClientID:   "cid-1",
+		Public:     true,
+		Scope:      DefaultScope,
+		Resource:   "https://mcp.example.com/mcp",
+		Generation: 1,
+		ExpiresAt:  now.Add(30 * 24 * time.Hour),
+	}
+	srv.mu.Unlock()
+
+	pair1, err := srv.issueTokenPair("cid-1", true, DefaultScope, "https://mcp.example.com/mcp", "fam-1", 1)
+	if err != nil {
+		t.Fatalf("issueTokenPair: %v", err)
+	}
+
+	doRefresh := func(rt string) (int, tokenResponse) {
+		resp, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+			"grant_type":    {"refresh_token"},
+			"client_id":     {"cid-1"},
+			"refresh_token": {rt},
+		})
+		if err != nil {
+			t.Fatalf("refresh POST: %v", err)
+		}
+		defer resp.Body.Close()
+		var out tokenResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// Gen 1 -> Gen 2.
+	status, tok2 := doRefresh(pair1.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("rt1->rt2 failed: %d", status)
+	}
+	// Grace replay of Gen 1 -> returns convergent Gen 2b.
+	now = now.Add(30 * time.Second)
+	status, tok2b := doRefresh(pair1.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("grace replay of rt1 failed: %d", status)
+	}
+	// Convergent Gen 2b advances cleanly to Gen 3!
+	now = now.Add(10 * time.Second)
+	status, tok3 := doRefresh(tok2b.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("convergent rt2b->rt3 failed: %d", status)
+	}
+	p3, err := srv.parseSignedToken(strings.TrimPrefix(tok3.RefreshToken, refreshTokenPrefix), "rt")
+	if err != nil || p3.Gen != 3 {
+		t.Fatalf("expected gen 3, err=%v payload=%+v", err, p3)
+	}
+
+	// Even within 3m leeway of the latest rotation, Gen 1 (current-2) must be rejected and revoke family.
+	now = now.Add(5 * time.Second)
+	status, _ = doRefresh(pair1.RefreshToken)
+	if status != http.StatusBadRequest {
+		t.Fatalf("expected 400 when replaying gen current-2, got %d", status)
+	}
+	// Family is now revoked: even Gen 3 and Gen 2 fail.
+	if status, _ = doRefresh(tok3.RefreshToken); status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for rt3 after gen-1 replay revocation, got %d", status)
+	}
+	if status, _ = doRefresh(tok2.RefreshToken); status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for rt2 after gen-1 replay revocation, got %d", status)
 	}
 }
